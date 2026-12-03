@@ -571,9 +571,11 @@ func readTool() ToolSpec {
 			}
 			start := argInt(args, "start_line", 0)
 			end := argInt(args, "end_line", 0)
+			const defaultReadWindowLines = 2000
 			selected := content
+			truncated := false
+			lines := strings.Split(content, "\n")
 			if start > 0 || end > 0 {
-				lines := strings.Split(content, "\n")
 				if start < 1 {
 					start = 1
 				}
@@ -581,15 +583,30 @@ func readTool() ToolSpec {
 					end = len(lines)
 				}
 				if start <= end {
+					if end-start+1 > defaultReadWindowLines {
+						end = start + defaultReadWindowLines - 1
+						truncated = true
+					}
 					selected = strings.Join(lines[start-1:end], "\n")
 				}
+			} else if len(lines) > defaultReadWindowLines {
+				start = 1
+				end = defaultReadWindowLines
+				truncated = true
+				selected = fmt.Sprintf("[showing lines 1-%d of %d. Pass start_line and end_line to read more.]\n%s",
+					end, totalLines, strings.Join(lines[:end], "\n"))
 			}
-			return toolResult(map[string]any{
+			res := map[string]any{
 				"path":        path,
 				"type":        "file",
 				"total_lines": totalLines,
 				"content":     selected,
-			}), nil
+			}
+			if truncated {
+				res["truncated"] = true
+				res["shown_end_line"] = end
+			}
+			return toolResult(res), nil
 		},
 	}
 }

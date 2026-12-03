@@ -72,9 +72,13 @@ func (m Model) renderLandingPage() string {
 	}
 
 	// Full landing screen with information card
-	cardWidth := width - 6
-	if cardWidth > 74 {
-		cardWidth = 74
+	mw := m.mainWidth()
+	if mw <= 0 {
+		mw = width
+	}
+	cardWidth := mw - 6
+	if cardWidth > 72 {
+		cardWidth = 72
 	}
 
 	modeDesc := "prompt before mutations & shell commands"

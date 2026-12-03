@@ -16,9 +16,10 @@ import (
 // httpTransport speaks JSON-RPC over streamable HTTP (POST + JSON or SSE
 // response). It also carries the Mcp-Session-Id header returned by initialize.
 type httpTransport struct {
-	url     string
-	headers map[string]string
-	client  *http.Client
+	url             string
+	headers         map[string]string
+	client          *http.Client
+	protocolVersion string
 
 	mu        sync.Mutex
 	nextID    int64
@@ -77,9 +78,13 @@ func (t *httpTransport) post(ctx context.Context, payload any) (*http.Response, 
 	if err != nil {
 		return nil, err
 	}
+	protoVer := t.protocolVersion
+	if protoVer == "" {
+		protoVer = protocolVersion
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", protocolVersion)
+	req.Header.Set("MCP-Protocol-Version", protoVer)
 	for k, v := range t.headers {
 		req.Header.Set(k, v)
 	}
@@ -142,8 +147,85 @@ func (t *httpTransport) notify(method string, params any) error {
 
 func (t *httpTransport) close() {
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
 	t.closed = true
+	sid := t.sessionID
+	protoVer := t.protocolVersion
+	if protoVer == "" {
+		protoVer = protocolVersion
+	}
 	t.mu.Unlock()
+
+	if sid != "" && t.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.url, nil); err == nil {
+			req.Header.Set("Mcp-Session-Id", sid)
+			req.Header.Set("MCP-Protocol-Version", protoVer)
+			for k, v := range t.headers {
+				req.Header.Set(k, v)
+			}
+			if resp, err := t.client.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+				_ = resp.Body.Close()
+			}
+		}
+	}
+}
+
+// CallAnonymousHTTP runs a single stateless-to-caller MCP tool call over
+// streamable HTTP without custom auth headers.
+func CallAnonymousHTTP(ctx context.Context, endpoint, toolName string, arguments map[string]any, timeout time.Duration) (json.RawMessage, error) {
+	return CallHTTP(ctx, endpoint, nil, toolName, arguments, timeout)
+}
+
+// CallHTTP runs a single stateless-to-caller MCP tool call over streamable HTTP
+// with optional extra headers: initialize, notifications/initialized,
+// tools/call, and best-effort DELETE session teardown. Redirects are disabled.
+func CallHTTP(ctx context.Context, endpoint string, headers map[string]string, toolName string, arguments map[string]any, timeout time.Duration) (json.RawMessage, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	hdrs := make(map[string]string, len(headers))
+	for k, v := range headers {
+		hdrs[k] = v
+	}
+	t := &httpTransport{
+		url:     endpoint,
+		headers: hdrs,
+		client: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+	defer t.close()
+
+	initRes, err := t.request(ctx, "initialize", map[string]any{
+		"protocolVersion": protocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "rakit", "version": "1.0"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var initPayload struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(initRes, &initPayload) == nil && strings.TrimSpace(initPayload.ProtocolVersion) != "" {
+		t.protocolVersion = strings.TrimSpace(initPayload.ProtocolVersion)
+	}
+	if err := t.notify("notifications/initialized", map[string]any{}); err != nil {
+		return nil, err
+	}
+	return t.request(ctx, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": arguments,
+	})
 }
 
 func readSSEResponse(r io.Reader, id int64) (json.RawMessage, error) {

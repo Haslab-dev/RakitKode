@@ -139,8 +139,8 @@ type Model struct {
 
 	// stuckBottom tracks whether the transcript should follow new output:
 	// true until the user scrolls up, restored by scrolling back down.
-	stuckBottom bool
-
+	stuckBottom   bool
+	sidebarHidden bool
 	quitRequested bool
 }
 
@@ -558,6 +558,11 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	case "ctrl+o":
 		// Toggle the selected tool block, else the newest finished one.
 		m.toggleToolOutput()
+		return true, nil
+	case "f2":
+		m.sidebarHidden = !m.sidebarHidden
+		m.invalidateRendered()
+		m.syncLayout()
 		return true, nil
 	case "ctrl+up":
 		m.moveBlockCursor(-1)
@@ -1022,18 +1027,19 @@ func (m *Model) syncLayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	taW := m.width - 6
+	mw := m.mainWidth()
+	taW := mw - 6
 	if taW < 20 {
 		taW = 20
 	}
 	m.textarea.SetWidth(taW)
-	vw := m.width - 2
+	vw := mw - 2
 	if vw < 24 {
 		vw = 24
 	}
 	m.viewport.SetWidth(vw)
 
-	h := m.height - m.taLines() - 9 // header + activity + input border + status + breathing room
+	h := m.height - m.taLines() - 10 // header + rule + activity + input border + status + breathing room
 	if boxes := m.overlayHeight(); boxes > 0 {
 		h -= boxes
 	}
@@ -1120,7 +1126,7 @@ func (m Model) renderModePill(mode string) string {
 	}
 }
 
-// renderHeader builds a modern badge/pill header bar across the top.
+// renderHeader builds a clean top bar with subtle divider rule.
 func (m Model) renderHeader() string {
 	brand := brandPillStyle.Render("❖ rakit")
 	var statusPill string
@@ -1140,13 +1146,20 @@ func (m Model) renderHeader() string {
 		pills = append(pills, statusPill)
 	}
 	pills = append(pills, modePill)
-	if m.width >= 80 {
+	mw := m.mainWidth()
+	if mw >= 72 {
 		pills = append(pills, wsPill)
 	}
-	if env := strings.TrimPrefix(m.envLabel(), "  ·  "); env != "" && m.width >= 110 {
+	if env := strings.TrimPrefix(m.envLabel(), "  ·  "); env != "" && mw >= 96 {
 		pills = append(pills, mcpPillStyle.Render("⚡ "+env))
 	}
-	return strings.Join(pills, " ")
+	bar := strings.Join(pills, " ")
+	ruleW := mw - 1
+	if ruleW < 10 {
+		ruleW = 10
+	}
+	rule := sidebarRuleStyle.Render(strings.Repeat("─", ruleW))
+	return bar + "\n" + rule
 }
 
 // View implements tea.Model. The app renders in the terminal's alternate
@@ -1182,13 +1195,17 @@ func (m Model) View() tea.View {
 	}
 	footer := m.inputBorderStyle().Render(input)
 
-	content := lipgloss.JoinVertical(lipgloss.Left,
+	mainCol := lipgloss.JoinVertical(lipgloss.Left,
 		header,
 		body,
 		m.activityLine(),
 		footer,
 		m.renderStatusBar(),
 	)
+	content := mainCol
+	if m.sidebarVisible() {
+		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, " ", m.renderSidebar())
+	}
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion

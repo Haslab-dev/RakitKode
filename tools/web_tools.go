@@ -2,14 +2,31 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/Haslab-dev/RakitKode/mcp"
+)
+
+const (
+	parallelMCPEndpoint  = "https://mcp.parallel.ai/mcp"
+	exaMCPEndpoint       = "https://mcp.exa.ai/mcp"
+	firecrawlMCPEndpoint = "https://mcp.firecrawl.dev/v2/mcp"
+)
+
+var (
+	parallelEndpointOverride  string
+	exaEndpointOverride       string
+	firecrawlEndpointOverride string
 )
 
 var (
@@ -71,13 +88,16 @@ func handleWebFetch(ctx context.Context, args map[string]any) (any, error) {
 	if rawURL == "" {
 		return nil, fmt.Errorf("url parameter is required")
 	}
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+	if !strings.Contains(rawURL, "://") {
 		rawURL = "https://" + rawURL
 	}
 
 	parsedURL, err := url.Parse(rawURL)
-	if err != nil || parsedURL.Host == "" {
+	if err != nil {
 		return nil, fmt.Errorf("invalid URL %q: %v", rawURL, err)
+	}
+	if err := validatePublicURL(parsedURL); err != nil {
+		return nil, err
 	}
 
 	maxLen := argInt(args, "max_length", 25000)
@@ -88,13 +108,34 @@ func handleWebFetch(ctx context.Context, args map[string]any) (any, error) {
 		maxLen = 60000
 	}
 
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if isBlockedIP(ip.IP) {
+					return nil, fmt.Errorf("blocked fetch to non-public address %s (%s)", host, ip.IP)
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+
 	client := &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:   20 * time.Second,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return fmt.Errorf("too many redirects (%d)", len(via))
 			}
-			return nil
+			return validatePublicURL(req.URL)
 		},
 	}
 
@@ -238,6 +279,10 @@ func webSearchTool() ToolSpec {
 					"type":        "integer",
 					"description": "Number of results to return (default 5, max 15)",
 				},
+				"backend": map[string]any{
+					"type":        "string",
+					"description": "Optional search backend: duckduckgo (default), parallel, exa, or firecrawl",
+				},
 			},
 			"required": []string{"query"},
 		},
@@ -264,15 +309,9 @@ func handleWebSearch(ctx context.Context, args map[string]any) (any, error) {
 		limit = 15
 	}
 
-	results, err := searchDuckDuckGo(ctx, query, limit)
-	if err != nil || len(results) == 0 {
-		// Fallback to DuckDuckGo Lite endpoint
-		liteResults, liteErr := searchDuckDuckGoLite(ctx, query, limit)
-		if liteErr == nil && len(liteResults) > 0 {
-			results = liteResults
-		} else if err != nil {
-			return nil, fmt.Errorf("search failed: %w", err)
-		}
+	results, err := searchWithBackends(ctx, query, limit, argString(args, "backend"))
+	if err != nil {
+		return nil, fmt.Errorf("search failed: %w", err)
 	}
 
 	var sb strings.Builder
@@ -404,4 +443,299 @@ func searchDuckDuckGoLite(ctx context.Context, query string, limit int) ([]Searc
 		}
 	}
 	return results, nil
+}
+
+func validatePublicURL(u *url.URL) error {
+	if u == nil {
+		return fmt.Errorf("invalid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q (only http/https allowed)", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("URL host is required")
+	}
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
+		return fmt.Errorf("blocked fetch to local host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+		return fmt.Errorf("blocked fetch to non-public IP %s", ip)
+	}
+	return nil
+}
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func configuredSearchBackends(explicit string) []string {
+	if b := strings.ToLower(strings.TrimSpace(explicit)); b != "" {
+		return []string{b}
+	}
+	raw := strings.TrimSpace(os.Getenv("RAKIT_SEARCH_BACKENDS"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("RAKIT_SEARCH_BACKEND"))
+	}
+	if raw == "" {
+		return []string{"duckduckgo"}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.ToLower(strings.TrimSpace(part))
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"duckduckgo"}
+	}
+	return out
+}
+
+func searchWithBackends(ctx context.Context, query string, limit int, explicitBackend string) ([]SearchResultItem, error) {
+	backends := configuredSearchBackends(explicitBackend)
+	var lastErr error
+	for _, backend := range backends {
+		var results []SearchResultItem
+		var err error
+		switch backend {
+		case "parallel":
+			results, err = searchParallelMCP(ctx, query, limit)
+		case "exa":
+			results, err = searchExaMCP(ctx, query, limit)
+		case "firecrawl":
+			results, err = searchFirecrawlMCP(ctx, query, limit)
+		case "duckduckgo", "ddg", "":
+			results, err = searchDuckDuckGo(ctx, query, limit)
+			if err != nil || len(results) == 0 {
+				if liteResults, liteErr := searchDuckDuckGoLite(ctx, query, limit); liteErr == nil && len(liteResults) > 0 {
+					results = liteResults
+					err = nil
+				} else if err == nil && liteErr != nil {
+					err = liteErr
+				}
+			}
+		default:
+			err = fmt.Errorf("unknown search backend %q", backend)
+		}
+		if err == nil && len(results) > 0 {
+			return results, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, nil
+}
+
+func searchParallelMCP(ctx context.Context, query string, limit int) ([]SearchResultItem, error) {
+	endpoint := parallelMCPEndpoint
+	if parallelEndpointOverride != "" {
+		endpoint = parallelEndpointOverride
+	}
+	raw, err := mcp.CallAnonymousHTTP(ctx, endpoint, "web_search", map[string]any{
+		"objective":      query,
+		"search_queries": []string{query},
+	}, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return parseParallelSearchResults(raw, limit)
+}
+
+func parseParallelSearchResults(raw json.RawMessage, limit int) ([]SearchResultItem, error) {
+	var payload struct {
+		IsError           bool `json:"isError"`
+		StructuredContent struct {
+			Results []struct {
+				URL      string   `json:"url"`
+				Title    string   `json:"title"`
+				Excerpts []string `json:"excerpts"`
+			} `json:"results"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("invalid parallel MCP search response: %w", err)
+	}
+	if payload.IsError {
+		return nil, fmt.Errorf("parallel MCP search returned an error")
+	}
+	var out []SearchResultItem
+	for _, r := range payload.StructuredContent.Results {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		u, err := url.Parse(strings.TrimSpace(r.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			continue
+		}
+		title := strings.TrimSpace(r.Title)
+		if title == "" {
+			title = u.String()
+		}
+		snippet := ""
+		for _, ex := range r.Excerpts {
+			cleaned := strings.Join(strings.Fields(ex), " ")
+			if cleaned != "" {
+				if len(cleaned) > 400 {
+					cleaned = cleaned[:400]
+				}
+				snippet = cleaned
+				break
+			}
+		}
+		out = append(out, SearchResultItem{
+			Title:   title,
+			URL:     u.String(),
+			Snippet: snippet,
+		})
+	}
+	return out, nil
+}
+
+func searchExaMCP(ctx context.Context, query string, limit int) ([]SearchResultItem, error) {
+	endpoint := exaMCPEndpoint
+	if exaEndpointOverride != "" {
+		endpoint = exaEndpointOverride
+	}
+	var headers map[string]string
+	if key := strings.TrimSpace(os.Getenv("EXA_API_KEY")); key != "" {
+		headers = map[string]string{
+			"x-api-key":     key,
+			"Authorization": "Bearer " + key,
+		}
+	}
+	raw, err := mcp.CallHTTP(ctx, endpoint, headers, "web_search_exa", map[string]any{
+		"query":      query,
+		"numResults": limit,
+	}, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return parseMCPSearchResults(raw, limit)
+}
+
+func searchFirecrawlMCP(ctx context.Context, query string, limit int) ([]SearchResultItem, error) {
+	endpoint := firecrawlMCPEndpoint
+	if firecrawlEndpointOverride != "" {
+		endpoint = firecrawlEndpointOverride
+	}
+	var headers map[string]string
+	if key := strings.TrimSpace(os.Getenv("FIRECRAWL_API_KEY")); key != "" {
+		headers = map[string]string{
+			"Authorization": "Bearer " + key,
+		}
+	}
+	raw, err := mcp.CallHTTP(ctx, endpoint, headers, "firecrawl_search", map[string]any{
+		"query": query,
+		"limit": limit,
+	}, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return parseMCPSearchResults(raw, limit)
+}
+
+type mcpSearchItem struct {
+	URL         string   `json:"url"`
+	Title       string   `json:"title"`
+	Snippet     string   `json:"snippet"`
+	Description string   `json:"description"`
+	Text        string   `json:"text"`
+	Excerpts    []string `json:"excerpts"`
+}
+
+func parseMCPSearchResults(raw json.RawMessage, limit int) ([]SearchResultItem, error) {
+	var payload struct {
+		IsError           bool `json:"isError"`
+		StructuredContent struct {
+			Results []mcpSearchItem `json:"results"`
+			Data    []mcpSearchItem `json:"data"`
+		} `json:"structuredContent"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("invalid MCP search response: %w", err)
+	}
+	if payload.IsError {
+		return nil, fmt.Errorf("MCP search returned an error")
+	}
+
+	items := payload.StructuredContent.Results
+	if len(items) == 0 {
+		items = payload.StructuredContent.Data
+	}
+	if len(items) == 0 {
+		for _, c := range payload.Content {
+			if strings.TrimSpace(c.Text) == "" {
+				continue
+			}
+			var inner struct {
+				Results []mcpSearchItem `json:"results"`
+				Data    []mcpSearchItem `json:"data"`
+			}
+			if json.Unmarshal([]byte(c.Text), &inner) == nil {
+				if len(inner.Results) > 0 {
+					items = append(items, inner.Results...)
+				} else if len(inner.Data) > 0 {
+					items = append(items, inner.Data...)
+				}
+			}
+		}
+	}
+
+	var out []SearchResultItem
+	for _, r := range items {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		u, err := url.Parse(strings.TrimSpace(r.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			continue
+		}
+		title := strings.TrimSpace(r.Title)
+		if title == "" {
+			title = u.String()
+		}
+		snippet := firstNonEmptySnippet(r)
+		out = append(out, SearchResultItem{
+			Title:   title,
+			URL:     u.String(),
+			Snippet: snippet,
+		})
+	}
+	return out, nil
+}
+
+func firstNonEmptySnippet(r mcpSearchItem) string {
+	candidates := append([]string{}, r.Excerpts...)
+	candidates = append(candidates, r.Snippet, r.Description, r.Text)
+	for _, raw := range candidates {
+		cleaned := strings.Join(strings.Fields(raw), " ")
+		if cleaned != "" {
+			if len(cleaned) > 400 {
+				return cleaned[:400]
+			}
+			return cleaned
+		}
+	}
+	return ""
 }

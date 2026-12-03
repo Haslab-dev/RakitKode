@@ -5,15 +5,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Haslab-dev/RakitKode/harness"
 	"github.com/Haslab-dev/RakitKode/tools"
 )
 
-// Harness-scheduled tool batching: this wires the harness tool scheduler
-// (internal/harness ScheduleTools) into ForgeADE's turn loop. Read-only /
-// concurrent-safe calls run in parallel groups (bounded, mirroring the harness
-// executor default of 10); mutating or unknown-classification calls run in
-// sequential singleton groups, preserving ForgeADE's approval-gate semantics.
+// Scheduled tool batching: read-only / concurrent-safe calls run in parallel
+// groups (bounded to maxParallelTools); mutating or unknown-classification
+// calls run in sequential singleton groups, preserving approval-gate semantics.
 
 // maxParallelTools mirrors the harness executor's default maxConcurrency.
 const maxParallelTools = 10
@@ -22,8 +19,8 @@ const maxParallelTools = 10
 // side-effect scope) to the harness scheduler without execution handlers.
 // Classification mirrors ForgeADE's own isReadOnlyTool/isMutatingTool so the
 // approval gate and the scheduler agree.
-func (m *Manager) schedRegistry() *harness.ToolRegistry {
-	reg := harness.NewToolRegistry()
+func (m *Manager) schedRegistry() *schedToolRegistry {
+	reg := newSchedToolRegistry()
 	if m.toolReg == nil {
 		return reg
 	}
@@ -36,7 +33,7 @@ func (m *Manager) schedRegistry() *harness.ToolRegistry {
 		if spec, ok := m.toolReg.Lookup(name); ok {
 			md = tools.MetaForSpec(spec)
 		}
-		meta := harness.ToolMetadata{
+		meta := schedToolMetadata{
 			Name:            name,
 			ReadOnly:        md.ReadOnly,
 			Destructive:     md.Destructive,
@@ -46,7 +43,7 @@ func (m *Manager) schedRegistry() *harness.ToolRegistry {
 			TimeoutMs:       int(md.Timeout / time.Millisecond),
 			MaxOutputBytes:  md.MaxOutputBytes,
 		}
-		_ = reg.Register(&harness.ToolEntry{Metadata: meta})
+		reg.Register(&schedToolEntry{Metadata: meta})
 	}
 	return reg
 }
@@ -75,7 +72,7 @@ func (m *Manager) executeScheduledBatch(ctx context.Context, sessionID string, t
 		return 0, true, 0
 	}
 	reg := m.schedRegistry()
-	calls := make([]harness.ToolCall, 0, len(toolCalls))
+	calls := make([]schedToolCall, 0, len(toolCalls))
 	byID := make(map[string]ContentBlock, len(toolCalls))
 	for _, tc := range toolCalls {
 		input := map[string]any{}
@@ -85,12 +82,12 @@ func (m *Manager) executeScheduledBatch(ctx context.Context, sessionID string, t
 			}
 		}
 		id := tc.ToolCallID
-		calls = append(calls, harness.ToolCall{ID: id, Name: tc.Name, Input: input})
+		calls = append(calls, schedToolCall{ID: id, Name: tc.Name, Input: input})
 		byID[id] = tc
 	}
 
-	sched, err := harness.ScheduleTools(reg, calls, maxParallelTools)
-	if err != nil || sched == nil {
+	sched := scheduleTools(reg, calls, maxParallelTools)
+	if sched == nil {
 		// Fall back to the sequential path on scheduling failure.
 		return m.executeBatchSequential(ctx, sessionID, toolCalls, turn)
 	}

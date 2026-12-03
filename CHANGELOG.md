@@ -3,6 +3,31 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.7.0 — 2026-12-03
+
+### Added
+- **Isolated Git Worktrees for Sub-agents (`worktree/`, `agent/agent.go`)**:
+  - Provisions isolated worktrees under `.worktrees/<session-id>` on `agent/<session-id>` branches for mutating sub-agents in git repositories (opt-out via `RAKIT_SUBAGENT_WORKTREE=0`).
+- **Non-destructive Smart Context Fitting (`agent/context_view.go`)**:
+  - Builds a compacted provider request view while keeping canonical session history intact, preserving atomic `tool_call`/`tool_result` groups, initial task, and recent turns.
+- **Post-Edit Verification Guard (`agent/verification.go`, `agent/agent.go`)**:
+  - Nudges the agent via volatile `<system-reminder>` when files were edited in a turn without running a build/test check afterwards.
+- **Opt-in MCP Web Search Backends (`mcp/http.go`, `tools/web_tools.go`)**:
+  - Added `mcp.CallHTTP` / `mcp.CallAnonymousHTTP` with `MCP-Protocol-Version` negotiation and `DELETE` session teardown.
+  - Added opt-in `parallel` (`https://mcp.parallel.ai/mcp`), `exa` (`https://mcp.exa.ai/mcp`, optional `EXA_API_KEY`), and `firecrawl` (`https://mcp.firecrawl.dev/v2/mcp`, optional `FIRECRAWL_API_KEY`) search backends via `backend` arg or `RAKIT_SEARCH_BACKENDS`.
+- **TUI Revamp (`cmd/rakit/tui/theme.go`, `sidebar.go`, `tui.go`, `landing.go`)**:
+  - Cohesive dark-slate palette, header divider, and a responsive right-hand context sidebar (`F2` toggle) showing session, model/token/cost metrics, active tasks, and shortcuts.
+
+### Security & Hardening
+- **SSRF Protection in `web_fetch` (`tools/web_tools.go`)**:
+  - Blocks non-HTTP(S) schemes, `localhost`/`.local`, and loopback, RFC1918 private, and link-local (`169.254.169.254`) IPs across dialer and redirects.
+- **Default Line-Window Cap on `read` (`tools/core_tools.go`)**:
+  - Caps unpaged reads at 2,000 lines with a paging header to prevent context blowups on large files.
+
+### Changed
+- **Codebase Slimming (~5,000+ LOC removed)**:
+  - Removed unused `agentclirc/` and `conffmt/` packages and replaced the legacy `harness/` package with a focused `agent/scheduler.go`.
+
 ## v0.6.1 — 2026-11-23
 
 ### Fixed

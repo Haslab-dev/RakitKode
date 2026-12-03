@@ -32,6 +32,7 @@ import (
 	"github.com/Haslab-dev/RakitKode/sandbox"
 	"github.com/Haslab-dev/RakitKode/skills"
 	"github.com/Haslab-dev/RakitKode/tools"
+	"github.com/Haslab-dev/RakitKode/worktree"
 	"github.com/google/uuid"
 )
 
@@ -97,6 +98,8 @@ type Session struct {
 	Skills          []string        `json:"skills,omitempty"`
 	ParentSessionID string          `json:"parent_session_id,omitempty"`
 	SubagentIDs     []string        `json:"subagent_ids,omitempty"`
+	WorktreePath    string          `json:"worktree_path,omitempty"`
+	WorktreeBranch  string          `json:"worktree_branch,omitempty"`
 	Messages        []AgentMessage  `json:"messages"`
 	Tasks           []TaskItem      `json:"tasks"`
 	Progress        SessionProgress `json:"progress,omitempty"`
@@ -347,7 +350,17 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 	m.loadDefinitions()
 	m.loadOrchestrationConfig()
 	m.syncPlugins("")
-	m.syncMCPTools(context.Background())
+	if m.mcpMgr != nil && m.toolReg != nil {
+		if len(m.mcpMgr.ListConnectedTools()) > 0 {
+			m.syncMCPTools(context.Background())
+		} else if len(m.mcpMgr.ListServers()) > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+				m.syncMCPTools(ctx)
+			}()
+		}
+	}
 
 	// Stream background-task lifecycle (bash run_in_background) to the UI and
 	// queue completion notifications for the owning session's next model step.
@@ -2089,6 +2102,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	isFinalSummaryStep := false
 	taskPrematureReminders := 0
 	emptyResponseReminders := 0
+	verificationNudges := 0
+	editedSinceLastVerify := false
+	pendingVerificationNudge := false
 	streamTimeoutRetries := 0
 	maxSteps := DefaultMaxReasoningSteps
 	if envMax := os.Getenv("RAKIT_MAX_STEPS"); envMax != "" {
@@ -2224,6 +2240,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// grinding and delegate or change approach.
 		if w := m.takeThrashWarning(sessionID); w != "" {
 			volatileParts = append(volatileParts, w)
+		}
+		if pendingVerificationNudge {
+			volatileParts = append(volatileParts, "Verification check: you modified files in this turn without running tests or a build check since. Run the most relevant check (e.g. test/build) via bash, or explain why no check can run.")
+			pendingVerificationNudge = false
 		}
 		// Completed background tasks (bash run_in_background) announce their
 		// outcome here — the model learns results without polling task_output.
@@ -2790,6 +2810,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			m.emitSessionUpdate(sessionID)
 
 			spent, fatal, failures := m.executeScheduledBatch(stepCtx, sessionID, toolCalls, turnNum)
+			editedSinceLastVerify = trackVerificationState(toolCalls, failures, editedSinceLastVerify)
 			budgetSpent += spent
 			if failures > 0 {
 				consecutiveToolFailures += failures
@@ -2978,6 +2999,17 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if ctx.Err() == nil && hasActiveGoal {
 			m.handleGoalTurnEnd(ctx, sessionID)
 			return
+		}
+
+		// Post-edit verification guard: if files were edited in this turn and no
+		// build/test command ran afterwards, nudge once before finishing.
+		m.mu.RLock()
+		canVerify := sess != nil && sess.AllowBash && !sess.ReadOnly
+		m.mu.RUnlock()
+		if len(toolCalls) == 0 && editedSinceLastVerify && canVerify && verificationNudges == 0 && !isFinalSummaryStep && maxSteps > 1 {
+			verificationNudges++
+			pendingVerificationNudge = true
+			continue
 		}
 
 		// No tool calls and no pending steering → the turn is done.
@@ -4204,7 +4236,22 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 		return "", err
 	}
 
+	var wtInfo *worktree.Info
+	if !readOnly && folder != "" && os.Getenv("RAKIT_SUBAGENT_WORKTREE") != "0" {
+		wtMgr := worktree.NewManager(folder)
+		if wtMgr.IsGitRepo() {
+			if info, wtErr := wtMgr.Create(subSess.ID); wtErr == nil {
+				wtInfo = info
+			}
+		}
+	}
+
 	b.m.mu.Lock()
+	if wtInfo != nil {
+		subSess.Folder = wtInfo.WorktreePath
+		subSess.WorktreePath = wtInfo.WorktreePath
+		subSess.WorktreeBranch = wtInfo.BranchName
+	}
 	if subModel != "" {
 		subSess.Model = subModel
 	}
@@ -4791,15 +4838,21 @@ func withFirstUser(msgs []AgentMessage, i int) []AgentMessage {
 // but constructs an anti-amnesia context summary from the truncated messages so the LLM
 // retains memory of earlier goals, decisions, files touched, and progress.
 func windowTranscriptWithSummary(msgs []AgentMessage, tail int) ([]AgentMessage, string) {
-	if len(msgs) <= tail+1 {
+	fitted, compacted := buildSmartContextView(msgs, tail)
+	if len(fitted) == 0 {
 		return msgs, ""
 	}
-	windowed := windowTranscript(msgs, tail)
-	if len(windowed) >= len(msgs) {
-		return windowed, ""
+	if len(fitted) >= len(msgs) {
+		if note := formatContextCompactionNote(compacted); note != "" {
+			return fitted, note
+		}
+		return fitted, ""
 	}
-	summary := buildContextSummary(msgs, windowed)
-	return windowed, summary
+	summary := buildContextSummary(msgs, fitted)
+	if note := formatContextCompactionNote(compacted); note != "" && summary != "" {
+		summary += "\n" + note
+	}
+	return fitted, summary
 }
 
 func buildContextSummary(allMsgs, windowed []AgentMessage) string {

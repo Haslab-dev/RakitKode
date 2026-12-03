@@ -2,6 +2,10 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -417,5 +421,34 @@ func TestBackgroundShellAndScheduleTools(t *testing.T) {
 	mCancel := cancelRes.(map[string]any)
 	if mCancel["cancelled"] != true {
 		t.Errorf("expected cancelled=true, got %v", mCancel["cancelled"])
+	}
+}
+
+func TestReadToolCapsLargeFilesWithPagingHeader(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.txt")
+	var sb strings.Builder
+	for i := 1; i <= 2500; i++ {
+		sb.WriteString(fmt.Sprintf("line-%d\n", i))
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := readTool()
+	res, err := spec.Handler(context.Background(), map[string]any{"path": path})
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", res)
+	}
+	content, _ := m["content"].(string)
+	if !strings.Contains(content, "[showing lines 1-2000 of 2500.") {
+		t.Fatalf("expected paging header, got: %.120s", content)
+	}
+	if strings.Contains(content, "line-2001\n") {
+		t.Fatal("expected lines beyond 2000 to be omitted by default")
 	}
 }
