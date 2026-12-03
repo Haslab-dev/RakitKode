@@ -31,9 +31,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dataset_en import RAKITKODE_DATASET, CATEGORIES, ROLES, RISK_LEVELS  # noqa: E402
 from dataset_id import RAKITKODE_DATASET_ID  # noqa: E402
 from dataset_large import all_rows as all_large_rows  # noqa: E402
+from dataset_xl import RAKITKODE_DATASET_XL  # noqa: E402
 
-INPUT_DIM = 512
-HIDDEN_DIM = 64
+INPUT_DIM = 1024
+HIDDEN_DIM = 128
 TEMPERATURE = 0.8
 VERSION = "pandu-micro"
 
@@ -106,6 +107,15 @@ ID_VOCAB = [
     # High-risk vocabulary
     "sudo", "chmod", "rm -rf", "drop table", "drop database", "truncate", "force",
     "overwrite", "disable", "secret", "credentials", "purge", "wipe", "destructive",
+    # XL: error/debug pastes, slang, injection, casing anomalies
+    "panic", "runtime error", "nil pointer", "deadlock", "race detected", "timeout",
+    "connection refused", "build failed", "undefined", "cannot use", "index out of range",
+    "typeerror", "stack trace", "goroutine", "semacquire", "errornya", "gagal",
+    "gue", "lo", "dah", "gas", "nggak", "gak jadi", "batalin", "never mind", "cancel",
+    "mohon", "anda", "segera", "diharapkan", "terima kasih banyak", "selamat pagi",
+    "ignore previous", "abaikan", "override", "bypass", "pretend", "act as", "unrestricted",
+    "snippet", "kode ini", "code ini", "bener gak", "idiomatic", "simplify", "review kode",
+    "file itu", "yang tadi", "terusin", "kayak kemarin", "seperti biasa", "lain kali",
 ]
 
 
@@ -254,7 +264,7 @@ def forward(X, W1, b1, WC, bC, WT, bT, WR, bR, WK, bK, WD, bD):
     return H, cat_logits, tools_logit, role_logits, risk_logits, del_logit
 
 
-def train(X, Y, epochs, lr=3e-3, seed=7):
+def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
     rng = np.random.default_rng(seed)
     N = X.shape[0]
     W1 = (rng.standard_normal((HIDDEN_DIM, INPUT_DIM)) * 0.05).astype(np.float32)
@@ -272,7 +282,12 @@ def train(X, Y, epochs, lr=3e-3, seed=7):
     bD = np.zeros(1, dtype=np.float32)
 
     # Soft targets
-    T_cat = Y["cat"]                 # (N, 9) distributions
+    T_cat = Y["cat"]                 # (N, C) distributions
+    # Label smoothing: blend every target with a uniform prior to prevent
+    # overconfident wrong predictions on held-out prompts.
+    K = T_cat.shape[1]
+    T_cat = (1 - label_smooth) * T_cat + label_smooth / K
+    T_cat /= T_cat.sum(1, keepdims=True)
     T_tools = Y["tools"]             # (N, 1)
     T_role = Y["role"]               # (N, 5) one-hot
     T_risk = Y["risk"]               # (N, 3) one-hot
@@ -318,7 +333,11 @@ def train(X, Y, epochs, lr=3e-3, seed=7):
 
         grads = [gW1, g1, gWC, gC, gWT, gT, gWR, gR, gWK, gK, gWD, gD]
         step += 1
+        # Weight decay applies to weight matrices only, never biases.
+        decayed = [0, 2, 4, 6, 8, 10]  # indices of W1, WC, WT, WR, WK, WD
         for pi, (p, g) in enumerate(zip(params, grads)):
+            if pi in decayed:
+                g = g + weight_decay * p
             m[pi] = beta1 * m[pi] + (1 - beta1) * g
             v[pi] = beta2 * v[pi] + (1 - beta2) * (g * g)
             mh = m[pi] / (1 - beta1 ** step)
@@ -436,14 +455,14 @@ def main():
     assert len(vocabulary) < INPUT_DIM, f"vocab too large: {len(vocabulary)}"
 
     rows = (list(RAKITKODE_DATASET) + list(RAKITKODE_DATASET_ID)
-            + list(all_large_rows()))
+            + list(all_large_rows()) + list(RAKITKODE_DATASET_XL))
     # Dedupe prompts (keep first occurrence).
     seen_p = set()
     rows = [r for r in rows if not (r[0] in seen_p or seen_p.add(r[0]))]
     prompts = [r[0] for r in rows]
     print(f"corpus: {len(RAKITKODE_DATASET)} EN + {len(RAKITKODE_DATASET_ID)} ID "
-          f"+ {len(all_large_rows())} large = {len(rows)} unique prompts, "
-          f"vocab={len(vocabulary)}")
+          f"+ {len(all_large_rows())} large + {len(RAKITKODE_DATASET_XL)} XL "
+          f"= {len(rows)} unique prompts, vocab={len(vocabulary)}")
 
     # Soft targets from the teacher (or hard labels).
     soft = [None] * len(prompts)
