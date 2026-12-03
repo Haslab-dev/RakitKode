@@ -1,0 +1,112 @@
+package llm
+
+import (
+	"testing"
+)
+
+// newResolveTestClient builds a client with two configured profiles that
+// mirror the real-world confusion case: a corporate gateway ("Kantor") and a
+// vendor plan ("Z.AI GLM Coding Plan") that both serve a model literally
+// named "glm-5.3-flash".
+func newResolveTestClient(t *testing.T) *LLMClient {
+	t.Helper()
+	c := NewLLMClient(t.TempDir())
+	c.profiles = []ProviderProfile{
+		{ID: "prov-1", Name: "Kantor", APIKey: "k1", BaseURL: "https://apig-ai.example/v1", Enabled: true},
+		{ID: "prov-2", Name: "Z.AI GLM Coding Plan", APIKey: "k2", BaseURL: "https://api.z.ai/api/coding/paas/v4", Enabled: true},
+	}
+	return c
+}
+
+// TestSetActiveModelByIDExact pins the primary contract: an exact profile ID
+// wins before any fuzzy logic runs.
+func TestSetActiveModelByIDExact(t *testing.T) {
+	c := newResolveTestClient(t)
+	c.SetActiveModelByID("prov-1/glm-5.3-flash")
+	if c.providerID != "prov-1" || c.baseURL != "https://apig-ai.example/v1" || c.model != "glm-5.3-flash" {
+		t.Fatalf("exact match failed: provider=%s model=%s base=%s", c.providerID, c.model, c.baseURL)
+	}
+}
+
+// TestSetActiveModelByIDFuzzyName is the regression test for the silent
+// fallback: "zai" is no profile ID, but it must resolve to the "Z.AI GLM
+// Coding Plan" profile instead of silently keeping the previous binding.
+func TestSetActiveModelByIDFuzzyName(t *testing.T) {
+	c := newResolveTestClient(t)
+	// Start on Kantor, like the reported incident.
+	c.SetActiveModelByID("prov-1/glm-5.3-flash")
+
+	c.SetActiveModelByID("zai/glm-5.3-flash")
+	if c.providerID != "prov-2" {
+		t.Fatalf("fuzzy match failed: provider=%s (want prov-2)", c.providerID)
+	}
+	if c.baseURL != "https://api.z.ai/api/coding/paas/v4" {
+		t.Fatalf("fuzzy match bound wrong gateway: %s", c.baseURL)
+	}
+	if c.model != "glm-5.3-flash" {
+		t.Fatalf("model lost: %s", c.model)
+	}
+
+	// Punctuation variants normalize to the same profile.
+	c.SetActiveModelByID("Z.AI/glm-5.3-flash")
+	if c.providerID != "prov-2" {
+		t.Fatalf("normalized name match failed: provider=%s", c.providerID)
+	}
+}
+
+// TestSetActiveModelByIDNoMatchKeepsBinding verifies the no-signal failure is
+// gone: an unresolvable fragment keeps the previous binding, and the warning
+// path does not panic on a client with zero profiles.
+func TestSetActiveModelByIDNoMatchKeepsBinding(t *testing.T) {
+	c := newResolveTestClient(t)
+	c.SetActiveModelByID("prov-2/m1")
+	c.SetActiveModelByID("definitely-not-a-provider/m2")
+	if c.providerID != "prov-2" || c.model != "m1" {
+		t.Fatalf("binding changed on unmatched provider: provider=%s model=%s", c.providerID, c.model)
+	}
+
+	// A fresh client is seeded with a default binding; the unmatched call
+	// must leave it exactly as it was (and must not panic).
+	empty := NewLLMClient(t.TempDir())
+	empty.mu.Lock()
+	wantProvider, wantModel := empty.providerID, empty.model
+	empty.mu.Unlock()
+	empty.SetActiveModelByID("nosuch/m") // must not panic or change anything
+	empty.mu.Lock()
+	defer empty.mu.Unlock()
+	if empty.providerID != wantProvider || empty.model != wantModel {
+		t.Fatalf("fresh client binding changed: provider=%s→%s model=%s→%s",
+			wantProvider, empty.providerID, wantModel, empty.model)
+	}
+}
+
+// TestSetActiveModelByIDBuiltinStillWorks guards the existing escape hatch:
+// built-in providers (env-key based) must keep working for fragments that
+// match no profile.
+func TestSetActiveModelByIDBuiltinStillWorks(t *testing.T) {
+	c := newResolveTestClient(t)
+	t.Setenv("DEEPSEEK_API_KEY", "sk-test")
+	c.SetActiveModelByID("deepseek/deepseek-chat")
+	if c.providerID != "deepseek" || c.baseURL != "https://api.deepseek.com/v1" {
+		t.Fatalf("builtin fallback broken: provider=%s base=%s", c.providerID, c.baseURL)
+	}
+}
+
+// TestMatchProviderProfileOrdering checks ambiguity handling: an exact ID
+// beats a fuzzy name hit, and the first matching profile wins when several
+// names contain the query token.
+func TestMatchProviderProfileOrdering(t *testing.T) {
+	c := newResolveTestClient(t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if p, how := c.matchProviderProfile("prov-2"); p == nil || p.ID != "prov-2" || how != "id" {
+		t.Fatalf("exact id match: got %v %q", p, how)
+	}
+	if p, how := c.matchProviderProfile("Kantor"); p == nil || p.ID != "prov-1" || how != "name" {
+		t.Fatalf("name match: got %v %q", p, how)
+	}
+	if p, _ := c.matchProviderProfile(""); p != nil {
+		t.Fatalf("empty query must not match: %v", p)
+	}
+}

@@ -648,6 +648,19 @@ func (c *LLMClient) SetActiveModelByID(fullID string) {
 		}
 	}
 	if best == nil {
+		// Fuzzy-resolve the provider fragment against configured profile
+		// names (e.g. "zai" -> "Z.AI GLM Coding Plan"). Previously an
+		// unmatched fragment silently kept the old binding, so requests
+		// went to the wrong gateway with no user-visible signal.
+		if p, how := c.matchProviderProfile(providerID); p != nil {
+			log.Printf("[llm] provider %q fuzzy-matched (%s) to profile %q (%s @ %s)",
+				providerID, how, p.ID, p.Name, p.BaseURL)
+			best = p
+		}
+	}
+	if best == nil {
+		log.Printf("[llm] SetActiveModelByID: %q matches no profile; keeping active binding provider=%s model=%s base=%s",
+			providerID, c.providerID, c.model, c.baseURL)
 		// No user profile: fall back to a built-in provider, using its
 		// standard environment key. This makes `--model deepseek/...`
 		// work with just DEEPSEEK_API_KEY set.
@@ -675,6 +688,71 @@ func splitModelID(fullID string) (string, string) {
 		return "", fullID
 	}
 	return fullID[:idx], fullID[idx+1:]
+}
+
+// normalizeProviderToken lowercases s and strips every non-alphanumeric
+// character so "Z.AI GLM Coding Plan", "z.ai-glm", and "zaiglm" compare
+// equal, and short fragments like "zai" can substring-match.
+func normalizeProviderToken(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// matchProviderProfile resolves a provider id-or-name fragment (e.g. "zai",
+// "z.ai", "kantor") to a configured profile. Matching order: exact
+// case-insensitive ID, exact normalized name, then token containment (every
+// alphanumeric token of the query appears inside the profile's normalized ID
+// or name). Caller must hold c.mu. Returns the profile and how it matched.
+func (c *LLMClient) matchProviderProfile(query string) (*ProviderProfile, string) {
+	if strings.TrimSpace(query) == "" {
+		return nil, ""
+	}
+	// 1. Case-insensitive exact ID.
+	lq := strings.ToLower(strings.TrimSpace(query))
+	for i := range c.profiles {
+		if strings.ToLower(c.profiles[i].ID) == lq {
+			return &c.profiles[i], "id"
+		}
+	}
+	nq := normalizeProviderToken(query)
+	if nq == "" {
+		return nil, ""
+	}
+	// 2. Exact normalized name ("Z.AI" == "z.ai").
+	for i := range c.profiles {
+		if normalizeProviderToken(c.profiles[i].Name) == nq {
+			return &c.profiles[i], "name"
+		}
+	}
+	// 3. Token containment: every token must appear in the normalized
+	// profile ID or name ("zai glm" matches "Z.AI GLM Coding Plan").
+	tokens := strings.FieldsFunc(query, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z')
+	})
+	for i := range c.profiles {
+		nn := normalizeProviderToken(c.profiles[i].Name)
+		ni := normalizeProviderToken(c.profiles[i].ID)
+		ok := true
+		for _, t := range tokens {
+			nt := normalizeProviderToken(t)
+			if nt == "" {
+				continue
+			}
+			if !strings.Contains(nn, nt) && !strings.Contains(ni, nt) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return &c.profiles[i], "fuzzy"
+		}
+	}
+	return nil, ""
 }
 
 // FindProviderForModel returns the provider ID that configured or owns this model,
