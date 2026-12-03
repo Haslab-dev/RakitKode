@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -80,6 +81,82 @@ type ErrStreamIdleTimeout struct {
 
 func (e *ErrStreamIdleTimeout) Error() string {
 	return fmt.Sprintf("stream idle timeout: no data received from model provider for %s", e.Timeout)
+}
+
+// ErrProviderModeration reports a provider-side refusal: the request reached
+// the provider and was rejected by its content filter / safety system. This is
+// a policy outcome, not a client bug, a transport failure, or a parsing
+// problem, so callers must not retry it and must not report it as such.
+type ErrProviderModeration struct {
+	Code    string // provider-specific error code, e.g. "1301"
+	Message string
+}
+
+func (e *ErrProviderModeration) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("provider rejected the request (content filter, code %s): %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("provider rejected the request (content filter): %s", e.Message)
+}
+
+// moderationErrorSignatures are substrings that identify content-filter
+// refusals. Providers share no error-code space, so the human-readable message
+// is matched too. Keep these specific: a broad word like "invalid" would
+// misclassify genuine request bugs as policy refusals.
+var moderationErrorSignatures = []string{
+	"inappropriate content",
+	"content filter",
+	"content_filter",
+	"content policy",
+	"sensitive content",
+	"safety system",
+	"moderation",
+	"flagged",
+}
+
+// knownModerationCodes maps provider-specific codes that mean "blocked by the
+// safety system". Z.AI/GLM uses 1301 for sensitive output.
+var knownModerationCodes = map[string]bool{
+	"1301": true, // Z.AI / GLM: output flagged as sensitive
+	"1302": true, // Z.AI / GLM: input flagged as sensitive
+}
+
+// classifyProviderError turns a provider error payload into a typed error,
+// separating policy refusals from generic provider failures so the UI can show
+// an actionable message instead of a misleading parse error.
+func classifyProviderError(message, code string) error {
+	message = strings.TrimSpace(message)
+	code = strings.TrimSpace(code)
+	if knownModerationCodes[code] {
+		return &ErrProviderModeration{Code: code, Message: message}
+	}
+	lower := strings.ToLower(message)
+	for _, sig := range moderationErrorSignatures {
+		if strings.Contains(lower, sig) {
+			return &ErrProviderModeration{Code: code, Message: message}
+		}
+	}
+	if code != "" {
+		return fmt.Errorf("provider error (code %s): %s", code, message)
+	}
+	return fmt.Errorf("provider error: %s", message)
+}
+
+// normalizeErrCode flattens a provider error code that may arrive as a string,
+// a JSON number, or be absent.
+func normalizeErrCode(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	case json.Number:
+		return t.String()
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(t)
+	}
 }
 
 type LLMMessage struct {
@@ -344,6 +421,28 @@ func NewLLMClient(dataDir string) *LLMClient {
 	return c
 }
 
+// matchActiveProfile finds the profile that a persisted active-profile record
+// points at. The ID is authoritative; the base URL is the fallback for records
+// written before IDs were stable. Returns nil when neither matches, so the
+// caller can fall back to its default selection.
+func matchActiveProfile(list []ProviderProfile, providerID, baseURL string) *ProviderProfile {
+	if providerID != "" {
+		for i := range list {
+			if list[i].ID == providerID {
+				return &list[i]
+			}
+		}
+	}
+	if normURL := normalizeBaseURL(baseURL); normURL != "" {
+		for i := range list {
+			if normalizeBaseURL(list[i].BaseURL) == normURL {
+				return &list[i]
+			}
+		}
+	}
+	return nil
+}
+
 func (c *LLMClient) loadProfiles() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -353,6 +452,35 @@ func (c *LLMClient) loadProfiles() {
 		var list []ProviderProfile
 		if json.Unmarshal(data, &list) == nil {
 			c.profiles = list
+			// Restore the last explicitly chosen provider/model first.
+			//
+			// profiles.json was written on every model switch but never read
+			// back: startup always fell through to the first enabled profile.
+			// That is why a model change looked like it had not persisted even
+			// though the file on disk was correct.
+			if active, aerr := os.ReadFile(c.profilePath); aerr == nil {
+				var p Profile
+				if json.Unmarshal(active, &p) == nil {
+					if best := matchActiveProfile(list, p.ProviderID, p.BaseURL); best != nil {
+						c.providerID = best.ID
+						c.apiKey = best.APIKey
+						if c.apiKey == "" {
+							c.apiKey = p.APIKey
+						}
+						c.baseURL = best.BaseURL
+						if c.baseURL == "" {
+							c.baseURL = p.BaseURL
+						}
+						switch {
+						case p.Model != "":
+							c.model = p.Model
+						case len(best.SelectedModels) > 0:
+							c.model = best.SelectedModels[0]
+						}
+						return
+					}
+				}
+			}
 			for _, p := range list {
 				if p.Enabled && len(p.SelectedModels) > 0 {
 					c.providerID = p.ID
@@ -604,11 +732,22 @@ func (c *LLMClient) SetActiveModel(providerID string, model string) {
 	}
 
 	// Persist so the active model survives restarts.
-	_ = os.MkdirAll(filepath.Dir(c.providersPath), 0755)
+	c.persistActiveLocked()
+}
+
+// persistActiveLocked writes both the provider list and the active profile to
+// disk. Caller must hold c.mu.
+//
+// Previously only SetActiveModel persisted. A model switch that resolved
+// through SetActiveModelByID (the "profileID/model" form used when a model is
+// picked without an explicit provider) updated the in-memory binding but
+// never touched disk, so the app came back on the old model after restart
+// and the change looked like it had not stuck.
+func (c *LLMClient) persistActiveLocked() {
 	if data, err := json.MarshalIndent(c.profiles, "", "  "); err == nil {
+		_ = os.MkdirAll(filepath.Dir(c.providersPath), 0755)
 		_ = os.WriteFile(c.providersPath, data, 0644)
 	}
-	// Persist the active profile file too.
 	_ = c.saveActiveProfileLocked()
 }
 
@@ -672,12 +811,23 @@ func (c *LLMClient) SetActiveModelByID(fullID string) {
 		c.baseURL = sp.BaseURL
 		c.model = model
 		c.apiKey = os.Getenv(sp.EnvKey)
+		c.persistActiveLocked()
 		return
 	}
 	c.providerID = best.ID
 	c.apiKey = best.APIKey
 	c.baseURL = best.BaseURL
 	c.model = model
+	// Move the chosen model to the front of the profile's list so the
+	// selection survives a reload, matching SetActiveModel.
+	next := []string{model}
+	for _, m := range best.SelectedModels {
+		if m != model {
+			next = append(next, m)
+		}
+	}
+	best.SelectedModels = next
+	c.persistActiveLocked()
 }
 
 // splitModelID splits "provider/model" into its parts, handling model ids that
@@ -1256,6 +1406,13 @@ func (c *LLMClient) ChatWithProviderStream(
 			// Stream tokens directly in real time from the HTTP connection!
 			sseResp, sseErr := parseSSEStream(reqCtx, br, onChunk, onToolCallDelta, idleTimer)
 			if sseErr != nil {
+				// A provider refusal arrived as a well-formed SSE event, so the
+				// stream parsed successfully; wrapping it as a parse failure
+				// would send the user chasing a client bug that does not exist.
+				var modErr *ErrProviderModeration
+				if errors.As(sseErr, &modErr) {
+					return nil, sseErr
+				}
 				if reqCtx.Err() != nil && ctx.Err() == nil {
 					return nil, &ErrStreamIdleTimeout{Timeout: idleTimeout}
 				}
@@ -1322,6 +1479,13 @@ func (c *LLMClient) ChatWithProviderStream(
 // openAICompletionResp mirrors the OpenAI chat-completions response shape
 // (also used by compatible providers/proxies).
 type openAICompletionResp struct {
+	// Error carries a provider refusal (content filter, quota, bad request)
+	// that some providers return with HTTP 200 instead of a non-2xx status.
+	Error struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	} `json:"error"`
 	Choices []struct {
 		Message struct {
 			Content          string     `json:"content"`
@@ -1348,6 +1512,12 @@ func parseOpenAIJSON(body []byte) (*LLMResponse, error) {
 // LLMResponse, logging the raw body when choices are missing so silent empty
 // responses are diagnosable.
 func buildLLMResponse(openAIResp openAICompletionResp, body []byte) (*LLMResponse, error) {
+	// A provider can answer HTTP 200 with an error payload and no choices;
+	// without this check the refusal was logged as a warning and surfaced as
+	// an empty response, hiding the actual reason.
+	if openAIResp.Error.Message != "" {
+		return nil, classifyProviderError(openAIResp.Error.Message, normalizeErrCode(openAIResp.Error.Code))
+	}
 	if len(openAIResp.Choices) == 0 {
 		log.Printf("[llm] WARNING: response has no choices; body=%s", truncateBody(body))
 		return &LLMResponse{Content: ""}, nil
@@ -1424,10 +1594,11 @@ func parseSSEStream(ctx context.Context, r io.Reader, onChunk func(deltaContent 
 			Error struct {
 				Message string `json:"message"`
 				Type    string `json:"type"`
+				Code    any    `json:"code"`
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &errCheck); err == nil && errCheck.Error.Message != "" {
-			return nil, fmt.Errorf("provider error: %s", errCheck.Error.Message)
+			return nil, classifyProviderError(errCheck.Error.Message, normalizeErrCode(errCheck.Error.Code))
 		}
 
 		var chunk struct {

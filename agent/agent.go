@@ -1958,8 +1958,14 @@ func parseSkillInvocation(text string) (string, string, bool) {
 // DefaultMaxReasoningSteps bounds the number of LLM calls per user message when not running
 // in unbounded mode. Set RAKIT_MAX_STEPS=0 or sess.MaxSteps = -1 for unlimited execution
 // (matching Claude Code and OpenAI Codex unbounded behavior).
-const DefaultMaxReasoningSteps = 120
+const DefaultMaxReasoningSteps = 300
 const maxReasoningSteps = DefaultMaxReasoningSteps
+
+// maxTranscriptMessages bounds how many messages are sent to the provider
+// proactively. Older turns are folded by smart compaction before the provider
+// has to reject the request, which is what makes long-horizon runs survive
+// instead of burning a request on every context-overflow error.
+const maxTranscriptMessages = 240
 
 // maxConsecutiveToolFailures stops a turn after this many back-to-back tool
 // errors when the model has not recovered.
@@ -2106,6 +2112,15 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	editedSinceLastVerify := false
 	pendingVerificationNudge := false
 	streamTimeoutRetries := 0
+	// Long-running turns must survive transient provider and network blips.
+	// Two attempts was too few for a task that runs for hours, so a single
+	// flaky window killed an otherwise healthy turn.
+	maxStreamRetries := 6
+	if v := os.Getenv("RAKIT_STREAM_RETRIES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			maxStreamRetries = n
+		}
+	}
 	maxSteps := DefaultMaxReasoningSteps
 	if envMax := os.Getenv("RAKIT_MAX_STEPS"); envMax != "" {
 		if v, err := strconv.Atoi(envMax); err == nil {
@@ -2201,7 +2216,15 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// Stable prefix: identity/rules, project conventions (without git
 		// status), skills catalog, memory and plugin prompts. This must stay
 		// byte-identical across steps for provider prefix caching to hit.
-		history, contextSummary := windowTranscriptWithSummary(sess.Messages, transcriptWindowSize)
+		// Long-horizon: keep the transcript window bounded so smart
+		// compaction engages proactively. The window used to be
+		// effectively unlimited until the provider returned an overflow
+		// error, which wasted a whole request on long sessions.
+		window := transcriptWindowSize
+		if len(sess.Messages) > maxTranscriptMessages && window > maxTranscriptMessages {
+			window = maxTranscriptMessages
+		}
+		history, contextSummary := windowTranscriptWithSummary(sess.Messages, window)
 		sysContent := sess.SystemPrompt
 		dialect := sess.Dialect
 		sysContent += projectCtx
@@ -2549,8 +2572,23 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				strings.Contains(errStr, "empty response") ||
 				strings.Contains(errStr, "connection reset") ||
 				strings.Contains(errStr, "eof")
-			if (errors.As(err, &idleTimeoutErr) || isInterruptedErr) && streamTimeoutRetries < 2 {
+			if (errors.As(err, &idleTimeoutErr) || isInterruptedErr) && streamTimeoutRetries < maxStreamRetries {
 				streamTimeoutRetries++
+				// Exponential backoff capped at 10s: a flaky provider should not
+				// be retried in a tight loop, and a long turn should not die on
+				// a short outage.
+				backoff := time.Duration(1<<uint(streamTimeoutRetries-1)) * time.Second
+				if backoff > 10*time.Second {
+					backoff = 10 * time.Second
+				}
+				log.Printf("[agent:%s] Stream error/interruption (%v); auto-recovering in %s and retrying step (attempt %d/%d)",
+					sessionID, err, backoff, streamTimeoutRetries, maxStreamRetries)
+				select {
+				case <-ctx.Done():
+					m.finishTurn(sessionID, ctx.Err().Error())
+					return
+				case <-time.After(backoff):
+				}
 				log.Printf("[agent:%s] Stream error/interruption (%v); auto-recovering and retrying step (attempt %d/2)",
 					sessionID, err, streamTimeoutRetries)
 				m.mu.Lock()
@@ -2580,6 +2618,21 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				time.Sleep(1 * time.Second)
 				iter-- // Retry the same step
 				continue
+			}
+			// A content-filter refusal is a provider policy decision: the request
+			// reached the provider and was rejected there. Retrying the same
+			// prompt fails identically, so explain what happened instead of
+			// leaving the user to read it as a client bug.
+			var modErr *llm.ErrProviderModeration
+			if errors.As(err, &modErr) {
+				code := modErr.Code
+				if code == "" {
+					code = "unknown"
+				}
+				m.finishTurn(sessionID, fmt.Sprintf(
+					"Model provider blocked this response with its content filter (code %s). This is a provider policy decision, not a client or network failure, and retrying the same prompt will fail the same way. Rephrase the request, or switch model/provider and try again.",
+					code))
+				return
 			}
 			m.finishTurn(sessionID, fmt.Sprintf("Error calling LLM: %v", err))
 			return
