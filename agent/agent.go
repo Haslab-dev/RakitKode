@@ -206,6 +206,7 @@ type Manager struct {
 	semMax           int
 	semNotify        chan struct{}
 	maxSubagentDepth int
+	toolBudget       int // per-turn budget points; <=0 = unlimited
 	orchConfig       OrchestrationConfig
 
 	// defaultFolder is the workspace root the app is currently serving.
@@ -320,6 +321,13 @@ type ManagerOptions struct {
 	// MaxSubagentDepth caps delegation depth (default 3; env
 	// RAKIT_MAX_SUBAGENT_DEPTH).
 	MaxSubagentDepth int
+	// ToolBudget is the per-turn tool budget in points (cheap=1, medium=3,
+	// high=10) surfaced to the model as steering guidance. A value <= 0
+	// disables budgeting entirely (unlimited) so long-horizon tasks are
+	// never cut off mid-verify loop. Defaults to unlimited when unset;
+	// hosts can opt back into budgeting by setting a positive value (env
+	// RAKIT_TOOL_BUDGET also respected when the option is absent).
+	ToolBudget int
 }
 
 // NewManagerWithOptions builds the Manager from explicit options. See
@@ -368,9 +376,13 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 		permSettings:     opts.Permissions,
 		hookRunner:       opts.Hooks,
 		maxSubagentDepth: opts.MaxSubagentDepth,
+		toolBudget:       opts.ToolBudget,
 	}
 	if m.maxSubagentDepth <= 0 {
 		m.maxSubagentDepth = envInt("RAKIT_MAX_SUBAGENT_DEPTH", 3)
+	}
+	if m.toolBudget == 0 {
+		m.toolBudget = envInt("RAKIT_TOOL_BUDGET", 0) // 0 = unlimited by default
 	}
 	maxSubs := opts.MaxSubagents
 	if maxSubs <= 0 {
@@ -2007,8 +2019,10 @@ const maxTranscriptMessages = 240
 // errors when the model has not recovered.
 const maxConsecutiveToolFailures = 3
 
-// maxToolBudget is the per-turn tool budget in points (cheap=1, medium=3,
-// high=10), surfaced to the model each iteration as guidance.
+// maxToolBudget is the legacy default per-turn tool budget in points
+// (cheap=1, medium=3, high=10). Budgeting is now configurable via
+// ManagerOptions.ToolBudget (or env RAKIT_TOOL_BUDGET); <=0 = unlimited,
+// which is the default for long-horizon tasks.
 const maxToolBudget = 300
 
 // persistDebounce coalesces session JSON writes during a turn.
@@ -2318,10 +2332,12 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		} else if len(history) < len(sess.Messages) {
 			volatileParts = append(volatileParts, "(Note: older conversation history was truncated from this request to fit the context window. The original task and recent exchanges are preserved.)")
 		}
-		if remaining := maxToolBudget - budgetSpent; remaining > 0 {
-			volatileParts = append(volatileParts, fmt.Sprintf("Tool budget remaining: %d points (cheap=1, medium=3, high=10). Prefer batched cheap tools (read_multiple, search) over many tiny calls; bash is expensive.", remaining))
-		} else {
-			volatileParts = append(volatileParts, "Tool budget exhausted — wrap up with a summary; no more tool calls.")
+		if m.toolBudget > 0 {
+			if remaining := m.toolBudget - budgetSpent; remaining > 0 {
+				volatileParts = append(volatileParts, fmt.Sprintf("Tool budget remaining: %d points (cheap=1, medium=3, high=10). Prefer batched cheap tools (read_multiple, search) over many tiny calls; bash is expensive.", remaining))
+			} else {
+				volatileParts = append(volatileParts, "Tool budget exhausted — wrap up with a summary; no more tool calls.")
+			}
 		}
 		if (sess.Goal != nil && sess.Goal.Status == "active") || sess.Progress.CurrentGoal != "" || len(sess.Progress.ActiveTodos) > 0 || len(sess.Progress.CompletedSteps) > 0 || len(sess.Tasks) > 0 {
 			var pb strings.Builder
@@ -3494,22 +3510,11 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 			})
 		}
 	} else if isCancel {
-		if len(sess.Messages) > 0 && sess.Messages[len(sess.Messages)-1].Role == "assistant" {
-			if len(sess.Messages[len(sess.Messages)-1].Content) == 0 {
-				sess.Messages[len(sess.Messages)-1].Content = []ContentBlock{
-					{Type: "text", Text: "*(stopped by user)*"},
-				}
-			}
-		} else {
-			sess.Messages = append(sess.Messages, AgentMessage{
-				ID:   uuid.New().String(),
-				Role: "assistant",
-				Content: []ContentBlock{
-					{Type: "text", Text: "*(stopped by user)*"},
-				},
-				Timestamp: time.Now(),
-			})
-		}
+		// User-initiated stop: keep whatever partial text already streamed
+		// (the last write stays on screen). Do not inject a
+		// "(stopped by user)" marker and do not set a turn error — a quiet,
+		// clean stop is the desired UX.
+		_ = isCancel
 	} else if len(sess.Messages) > 0 && sess.Messages[len(sess.Messages)-1].Role == "assistant" && len(sess.Messages[len(sess.Messages)-1].Content) == 0 {
 		sess.Messages = sess.Messages[:len(sess.Messages)-1]
 	}
