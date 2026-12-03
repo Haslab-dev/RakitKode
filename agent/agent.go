@@ -81,13 +81,45 @@ const (
 	StateExecuting     SessionState = "executing"
 	StateAwaiting      SessionState = "awaiting_approval"
 	StateAwaitingInput SessionState = "awaiting_input"
+	// StateUnavailable marks a sub-agent whose turn could not run because its
+	// model or provider is unusable (unknown model, bad key, no route). It is
+	// a failure, never a completion.
+	StateUnavailable SessionState = "unavailable"
 )
 
+// IsProviderUnavailableError reports whether err means the model/provider
+// itself is unusable, as opposed to the task failing on its own merits.
+func IsProviderUnavailableError(err string) bool {
+	e := strings.ToLower(err)
+	if e == "" {
+		return false
+	}
+	switch {
+	case strings.Contains(e, "status 401"), strings.Contains(e, "status 403"),
+		strings.Contains(e, "authentication_error"), strings.Contains(e, "invalid api key"),
+		strings.Contains(e, "invalid anthropic api key"), strings.Contains(e, "insufficient_quota"),
+		// Billing exhaustion is as fatal to a sub-agent as a bad key: the
+		// provider refused the request outright, so no work was done.
+		strings.Contains(e, "insufficient_balance"), strings.Contains(e, "status 402"), strings.Contains(e, "billing"),
+		strings.Contains(e, "no provider configured"), strings.Contains(e, "no llm provider"),
+		strings.Contains(e, "model not found"), strings.Contains(e, "unknown model"),
+		strings.Contains(e, `"code":"1211"`), strings.Contains(e, "code 1211"),
+		strings.Contains(e, "model_not_found"), strings.Contains(e, "does not exist"),
+		strings.Contains(e, "is not available"), strings.Contains(e, "not supported for model"),
+		strings.Contains(e, "status 404"):
+		return true
+	}
+	return false
+}
+
 type Session struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	RoleFilter      RoleFilter      `json:"role_filter"`
-	State           SessionState    `json:"state"`
+	ID         string       `json:"id"`
+	Name       string       `json:"name"`
+	RoleFilter RoleFilter   `json:"role_filter"`
+	State      SessionState `json:"state"`
+	// TurnError holds the provider/model error of a turn that ended in
+	// StateUnavailable, so waiters can explain why the sub-agent did no work.
+	TurnError       string          `json:"turn_error,omitempty"`
 	Folder          string          `json:"folder"`
 	ProjectName     string          `json:"project_name,omitempty"`
 	Model           string          `json:"model,omitempty"`
@@ -199,6 +231,10 @@ type SubagentNotification struct {
 	Role      string
 	Output    string
 	Completed time.Time
+	// Status is "completed" or "unavailable"; Error holds the provider error
+	// for the latter so the UI can show why instead of a success notice.
+	Status string
+	Error  string
 }
 
 type AgentSchedule struct {
@@ -3425,11 +3461,21 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 		detector.Reset()
 	}
 	m.resetThrash(sessionID)
-	sess.State = StateIdle
 	sess.Interrupted = false
 	sess.PendingTools = nil
 	sess.PendingQuestions = nil
 	m.clearJournal(sessionID)
+	// A turn that failed because the model/provider is unusable ends in
+	// StateUnavailable rather than StateIdle, so waiters and the sidebar
+	// report it as not-done instead of "completed with notice".
+	unavailable := IsProviderUnavailableError(errMsg)
+	sess.TurnError = ""
+	if unavailable {
+		sess.State = StateUnavailable
+		sess.TurnError = errMsg
+	} else {
+		sess.State = StateIdle
+	}
 	sess.UpdatedAt = time.Now()
 	isCancel := errMsg != "" && strings.Contains(strings.ToLower(errMsg), "canceled")
 	if errMsg != "" && !isCancel {
@@ -3503,6 +3549,10 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 			} else if errMsg != "" && !strings.Contains(finalOutput, errMsg) {
 				finalOutput = finalOutput + fmt.Sprintf("\n\n(Execution status: %s)", errMsg)
 			}
+			noteStatus := "completed"
+			if unavailable {
+				noteStatus = "unavailable"
+			}
 
 			m.subagentNotesMu.Lock()
 			m.subagentNotes[parentID] = append(m.subagentNotes[parentID], SubagentNotification{
@@ -3511,17 +3561,29 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 				Role:      string(sess.RoleFilter),
 				Output:    finalOutput,
 				Completed: time.Now(),
+				Status:    noteStatus,
+				Error:     errMsg,
 			})
 			m.subagentNotesMu.Unlock()
 
-			statusSummary := "completed"
-			if errMsg != "" {
-				statusSummary = fmt.Sprintf("completed with notice: %s", errMsg)
+			// Never dress a failed run up as a completion: an unusable
+			// model/provider is reported as UNAVAILABLE so the parent does
+			// not treat a zero-work run as finished.
+			if unavailable {
+				parentNotificationText = fmt.Sprintf(
+					"[Sub-agent Notification]\nSub-agent %q (%s, ID: %s) is UNAVAILABLE and did NOT complete. No work was done by it; do not treat this task as finished.\n\nReason: %s\n\nFix: pick a model the provider actually serves (or a working key) for this sub-agent, then retry.",
+					sess.Name, sess.RoleFilter, sess.ID, errMsg,
+				)
+			} else {
+				statusSummary := "completed"
+				if errMsg != "" {
+					statusSummary = fmt.Sprintf("completed with notice: %s", errMsg)
+				}
+				parentNotificationText = fmt.Sprintf(
+					"[Sub-agent Notification]\nSub-agent %q (%s, ID: %s) has %s.\n\nAccomplishments & Summary of Work:\n%s",
+					sess.Name, sess.RoleFilter, sess.ID, statusSummary, finalOutput,
+				)
 			}
-			parentNotificationText = fmt.Sprintf(
-				"[Sub-agent Notification]\nSub-agent %q (%s, ID: %s) has %s.\n\nAccomplishments & Summary of Work:\n%s",
-				sess.Name, sess.RoleFilter, sess.ID, statusSummary, finalOutput,
-			)
 		}
 	}
 	m.saveSessionLocked(sessionID)
@@ -4383,6 +4445,7 @@ func (b *sessionBridge) GetSubagents() []tools.SubagentSummary {
 				Role:     string(sub.RoleFilter),
 				Model:    sub.Model,
 				State:    string(sub.State),
+				Error:    sub.TurnError,
 				Folder:   sub.Folder,
 				ParentID: sub.ParentSessionID,
 				Output:   lastText,
@@ -4516,6 +4579,17 @@ func (m *Manager) WaitSubagent(ctx context.Context, subID string, timeout time.D
 		}
 		state := sub.State
 		isDone := state == StateIdle
+		if state == StateUnavailable {
+			m.mu.RUnlock()
+			return map[string]any{
+				"subagent_id": subID,
+				"status":      "unavailable",
+				"state":       string(state),
+				"output":      "",
+				"error":       sub.TurnError,
+				"message":     "Subagent is UNAVAILABLE: its model or provider is unusable, so it did NOT complete and did no work. Do not report this task as done. Fix the sub-agent's model/key and retry.",
+			}, nil
+		}
 		if state == StateAwaiting {
 			var lastAssistantText string
 			for i := len(sub.Messages) - 1; i >= 0; i-- {
@@ -6099,6 +6173,8 @@ Instruction precedence: this system prompt defines your identity and rules for t
 - Before acting, think through the task step by step. Use tools to gather real context from the
   workspace (read files, search, list directories, check git status) instead of guessing.
 - Keep answers focused and skimmable: use short paragraphs and bullets where helpful.
+- Scale length to the request: a greeting such as "hi" or "halo" gets a one-line friendly
+  reply with no capability summary; simple questions get a sentence or two. Never pad.
 - When you make changes, summarize the changes and suggest how to verify them.
 
 ## Working style

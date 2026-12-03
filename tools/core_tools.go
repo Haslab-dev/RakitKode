@@ -110,11 +110,13 @@ type SessionBridge interface {
 
 // SubagentSummary summarizes a child agent session.
 type SubagentSummary struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Role     string `json:"role"`
-	Model    string `json:"model,omitempty"`
-	State    string `json:"state"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Role  string `json:"role"`
+	Model string `json:"model,omitempty"`
+	State string `json:"state"`
+	// Error explains a sub-agent whose state is "unavailable".
+	Error    string `json:"error,omitempty"`
 	Folder   string `json:"folder"`
 	ParentID string `json:"parent_id,omitempty"`
 	Output   string `json:"output,omitempty"`
