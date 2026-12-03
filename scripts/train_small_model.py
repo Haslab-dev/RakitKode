@@ -446,6 +446,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-distill", action="store_true")
     ap.add_argument("--epochs", type=int, default=600)
+    ap.add_argument("--feedback", metavar="JSONL", default=None,
+                    help="routing_feedback.jsonl from the agent runtime; "
+                         "mined as weighted reinforcement examples")
     args = ap.parse_args()
 
     vocabulary = BASE_VOCAB + ID_VOCAB
@@ -459,6 +462,57 @@ def main():
     # Dedupe prompts (keep first occurrence).
     seen_p = set()
     rows = [r for r in rows if not (r[0] in seen_p or seen_p.add(r[0]))]
+    n_curated = len(rows)  # curated rows = held-out split universe (default)
+
+    # --- Reinforcement rows from runtime routing feedback ---
+    # Misroutes (negative reward, suggested_category present) become
+    # correction examples heavily oversampled; successful routings become
+    # positive pins lightly oversampled. Reward scale matches decisions/feedback.go.
+    if args.feedback:
+        import json as _json
+        import os as _os
+        fb_rows = []
+        n_mis, n_pin = 0, 0
+        if _os.path.exists(args.feedback):
+            with open(args.feedback) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = _json.loads(line)
+                    except _json.JSONDecodeError:
+                        continue
+                    if ev.get("outcome") not in ("success", "error", "user_stop"):
+                        continue
+                    prompt = ev.get("prompt", "").strip()
+                    if not prompt or len(prompt) > 1500:
+                        continue
+                    reward = float(ev.get("reward") or 0)
+                    if ev.get("suggested_category") in GO_CATEGORIES and reward < 0:
+                        # True misroute: label with the category the executed
+                        # tools prove was intended.
+                        cat = ev["suggested_category"]
+                        copies = 4 if reward <= -0.8 else 3  # user_stop etc.
+                        risk = "high" if reward <= -1.5 else "medium"
+                        fb_rows.extend([(prompt, cat, 1.0, "coder", risk, 0.0)] * copies)
+                        n_mis += 1
+                    elif reward >= 1.0 and ev.get("category") in GO_CATEGORIES:
+                        # Correct routing: light positive pin.
+                        fb_rows.extend([(prompt, ev["category"], 1.0, "coder", "low", 0.0)] * 2)
+                        n_pin += 1
+        if fb_rows:
+            # Feedback rows come last so they never displace curated prompts
+            # in the stratified split; they are also excluded from the
+            # held-out gate below (their labels come from runtime evidence).
+            known = {r[0] for r in rows}
+            fb_rows = [r for r in fb_rows if r[0] not in known]
+            rows = rows + fb_rows
+            print(f"feedback: +{len(fb_rows)} weighted rows "
+                  f"({n_mis} misroute corrections, {n_pin} positive pins)")
+        else:
+            print("feedback: no usable events found")
+
     prompts = [r[0] for r in rows]
     print(f"corpus: {len(RAKITKODE_DATASET)} EN + {len(RAKITKODE_DATASET_ID)} ID "
           f"+ {len(all_large_rows())} large + {len(RAKITKODE_DATASET_XL)} XL "
@@ -511,10 +565,12 @@ def main():
     }
 
     # --- Stratified train/test split (85/15, deterministic) ---
+    # The held-out gate covers curated rows only; feedback rows are always
+    # trained on (their labels come from runtime evidence, not curation).
     rng = np.random.default_rng(42)
     test_idx = []
     for c in GO_CATEGORIES:
-        idxs = np.array([i for i, r in enumerate(rows) if r[1] == c])
+        idxs = np.array([i for i, r in enumerate(rows[:n_curated]) if r[1] == c])
         n_test = max(1, int(round(len(idxs) * 0.15)))
         test_idx.extend(rng.choice(idxs, size=n_test, replace=False).tolist())
     test_mask = np.zeros(len(rows), dtype=bool)

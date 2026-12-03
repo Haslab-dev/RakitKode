@@ -182,6 +182,8 @@ type Manager struct {
 	termMgr         ShellManager
 	jevRouter       *decisions.Router
 	decAdapter      *decisions.FileAdapter
+	routingGoals    map[string]string                  // session id → last routed prompt (feedback)
+	usedToolsTurn   map[string][]string                // session id → tools executed this turn
 	shells          map[string]string                  // agent session id → persistent shell id
 	fileStates      map[string]*tools.FileStateTracker // session id → read-state tracker
 	bus             *events.Bus
@@ -343,6 +345,7 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 	}
 
 	router := decisions.NewRouter("", dataDir)
+	router.EnableFeedback(dataDir) // routing feedback JSONL for RL-style retraining
 	decPath := ""
 	if dataDir != "" {
 		decPath = filepath.Join(dataDir, "decisions.json")
@@ -352,6 +355,8 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 	m := &Manager{
 		sessions:         make(map[string]*Session),
 		definitions:      make(map[string]AgentDefinition),
+		routingGoals:     make(map[string]string),
+		usedToolsTurn:    make(map[string][]string),
 		llmClient:        opts.LLMClient,
 		toolReg:          opts.ToolRegistry,
 		skillMgr:         opts.Skills,
@@ -2109,6 +2114,16 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		m.syncPlugins(sessionID)
 		m.syncMCPTools(ctx)
 
+		// Dynamic skills: refresh the router's live skill list so newly
+		// created/installed skills become routable immediately, no retraining.
+		if m.skillMgr != nil {
+			skillNames := make([]string, 0, 8)
+			for _, s := range m.skillMgr.List() {
+				skillNames = append(skillNames, s.Name)
+			}
+			m.jevRouter.SetSkillNames(skillNames)
+		}
+
 		if goal != "" {
 			probeStarted = true
 			allTools := m.toolReg.Definitions()
@@ -2119,6 +2134,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				} else {
 					routedTools, _ = m.jevRouter.Route(ctx, goal, allTools)
 				}
+				m.mu.Lock()
+				m.routingGoals[sessionID] = goal
+				m.mu.Unlock()
 				jevRouted = true
 			}()
 		}
@@ -3257,6 +3275,10 @@ func (m *Manager) handlePlanModeCall(sessionID string, block ContentBlock, turn 
 // executeToolCallDetailed additionally returns the structured display payload
 // (raw tool result map) the UI renders from the tool_end event.
 func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string, block ContentBlock, turn ...int) (string, map[string]any, error) {
+	// Track executed tools for routing feedback (reward scoring).
+	m.mu.Lock()
+	m.usedToolsTurn[sessionID] = append(m.usedToolsTurn[sessionID], block.Name)
+	m.mu.Unlock()
 	currentTurn := 1
 	if len(turn) > 0 && turn[0] > 0 {
 		currentTurn = turn[0]
@@ -3494,6 +3516,22 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 	}
 	sess.UpdatedAt = time.Now()
 	isCancel := errMsg != "" && strings.Contains(strings.ToLower(errMsg), "canceled")
+	// Routing feedback: attribute the turn outcome to the last routed prompt
+	// (success | error | user_stop) so the trainer can mine misroutes.
+	fbPrompt := m.routingGoals[sessionID]
+	fbUsed := m.usedToolsTurn[sessionID]
+	delete(m.routingGoals, sessionID)
+	delete(m.usedToolsTurn, sessionID)
+	if m.jevRouter != nil && fbPrompt != "" {
+		outcome := "success"
+		switch {
+		case isCancel:
+			outcome = "user_stop"
+		case errMsg != "":
+			outcome = "error"
+		}
+		m.jevRouter.RecordRoutingOutcome(fbPrompt, outcome, errMsg, fbUsed)
+	}
 	if errMsg != "" && !isCancel {
 		if len(sess.Messages) > 0 && sess.Messages[len(sess.Messages)-1].Role == "assistant" && len(sess.Messages[len(sess.Messages)-1].Content) == 0 {
 			sess.Messages[len(sess.Messages)-1].Content = []ContentBlock{

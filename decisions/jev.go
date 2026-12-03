@@ -82,6 +82,8 @@ type Router struct {
 	stats         RouterStats
 	disabledUntil time.Time
 	localEngine   *LocalDecisionEngine
+	skills        dynamicSkills   // runtime skill names for dynamic routing
+	feedback      *FeedbackLogger // optional routing feedback JSONL recorder
 }
 
 // JevRouter is an alias for Router.
@@ -184,6 +186,66 @@ func (r *Router) SetAPIKey(key string) {
 // SetEndpoint overrides the routing service URL (default
 // https://api.typesafe.ai/v1/systemone) so hosts can point at a
 // self-hosted or proxied classifier.
+// SetSkillNames refreshes the dynamic skill name list used for routing.
+// Call after ListSkills each turn; new skills become routable instantly
+// without retraining.
+func (r *Router) SetSkillNames(names []string) { r.skills.set(names) }
+
+// EnableFeedback turns on routing feedback JSONL capture in dataDir.
+func (r *Router) EnableFeedback(dataDir string) {
+	if fl := NewFeedbackLogger(dataDir); fl != nil {
+		r.mu.Lock()
+		r.feedback = fl
+		r.mu.Unlock()
+	}
+}
+
+// RecordRoutingOutcome attributes a finished turn to the newest unmatched
+// feedback event for this prompt (success | error | user_stop).
+func (r *Router) RecordRoutingOutcome(prompt, outcome, errMsg string, usedTools []string) {
+	r.feedback.RecordOutcome(prompt, outcome, errMsg, usedTools)
+}
+
+// augmentWithDynamicSkills force-includes skill tools when the prompt names
+// an available skill (word-boundary match), returning the augmented routed
+// set and "skills" when a dynamic match fired ("" otherwise).
+func (r *Router) augmentWithDynamicSkills(prompt string, routed, all []llm.ToolDefinition) ([]llm.ToolDefinition, string) {
+	hits := r.skills.match(strings.ToLower(prompt))
+	if len(hits) == 0 {
+		return routed, ""
+	}
+	existing := make(map[string]bool, len(routed))
+	for _, td := range routed {
+		existing[strings.ToLower(td.Function.Name)] = true
+	}
+	for _, td := range dynamicSkillToolDefs(all) {
+		if !existing[strings.ToLower(td.Function.Name)] {
+			routed = append(routed, td)
+		}
+	}
+	return routed, "skills"
+}
+
+// recordFeedback appends one routing event to the feedback JSONL (no-op when
+// capture is disabled).
+func (r *Router) recordFeedback(prompt, category, source string, dec *RouteDecision, routed []llm.ToolDefinition) {
+	if r.feedback == nil {
+		return
+	}
+	names := make([]string, 0, len(routed))
+	for _, td := range routed {
+		names = append(names, td.Function.Name)
+	}
+	var conf float64
+	if dec != nil {
+		conf = dec.Confidence
+	}
+	r.feedback.Record(&FeedbackEvent{
+		Prompt: prompt, Category: category, Source: source,
+		Confidence: conf, Routed: names,
+	})
+}
+
 func (r *Router) SetEndpoint(url string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -784,11 +846,24 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 			if dec != nil {
 				cat = dec.Category
 			}
+			routed, dynCat := r.augmentWithDynamicSkills(prompt, routed, allTools)
+			if dynCat != "" {
+				cat = dynCat
+				if dec != nil {
+					dec.Category = dynCat
+				}
+			}
 			r.recordRoute(cat, len(allTools), len(routed), len(prompt), 0)
+			r.recordFeedback(prompt, cat, "local", dec, routed)
 			return routed, dec
 		}
 		routed, category := HeuristicRoute(prompt, allTools)
+		routed, dynCat := r.augmentWithDynamicSkills(prompt, routed, allTools)
+		if dynCat != "" {
+			category = dynCat
+		}
 		r.recordRoute(category, len(allTools), len(routed), len(prompt), 0)
+		r.recordFeedback(prompt, category, "heuristic", nil, routed)
 		return routed, nil
 	}
 
@@ -886,7 +961,6 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 	// Exception: when the prompt cites a registered tool by name, the user (or model)
 	// explicitly wants that tool — route exactly those instead of nothing.
 	if needsTools < 0.25 || category == "none" {
-		r.recordRoute("none", len(allTools), 0, len(prompt), time.Since(start))
 		// Never hand the model an empty toolset: it would hallucinate
 		// capabilities from training data. Keep the universal set (plus any
 		// explicitly cited tools) available even in chat-only turns.
@@ -902,17 +976,38 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 				}
 			}
 		}
+		// Dynamic skills: a prompt naming an available skill must be able to
+		// reach skill tools even when Jev classified the turn as chat.
+		universal, dynCat := r.augmentWithDynamicSkills(prompt, universal, allTools)
+		if dynCat != "" {
+			category = dynCat
+			decision.Category = dynCat
+		}
+		r.recordRoute(category, len(allTools), len(universal), len(prompt), time.Since(start))
+		r.recordFeedback(prompt, category, "jev", decision, universal)
 		return universal, decision
 	}
 
 	// 2. Filter tools according to Jev's chosen category
 	filtered := filterToolsByCategory(category, prompt, allTools)
 	if len(filtered) == 0 {
-		r.recordRoute(category, len(allTools), len(allTools), len(prompt), time.Since(start))
-		return allTools, decision
+		routed, dynCat := r.augmentWithDynamicSkills(prompt, allTools, allTools)
+		if dynCat != "" {
+			category = dynCat
+			decision.Category = dynCat
+		}
+		r.recordRoute(category, len(allTools), len(routed), len(prompt), time.Since(start))
+		r.recordFeedback(prompt, category, "jev", decision, routed)
+		return routed, decision
 	}
 
+	filtered, dynCat := r.augmentWithDynamicSkills(prompt, filtered, allTools)
+	if dynCat != "" {
+		category = dynCat
+		decision.Category = dynCat
+	}
 	r.recordRoute(category, len(allTools), len(filtered), len(prompt), time.Since(start))
+	r.recordFeedback(prompt, category, "jev", decision, filtered)
 	return filtered, decision
 }
 
