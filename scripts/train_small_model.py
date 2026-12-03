@@ -30,14 +30,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataset_en import RAKITKODE_DATASET, CATEGORIES, ROLES, RISK_LEVELS  # noqa: E402
 from dataset_id import RAKITKODE_DATASET_ID  # noqa: E402
+from dataset_large import all_rows as all_large_rows  # noqa: E402
 
-INPUT_DIM = 256
+INPUT_DIM = 512
 HIDDEN_DIM = 64
 TEMPERATURE = 0.8
 VERSION = "pandu-micro"
 
 # Go-side label spaces (decisions/weights_generated.go) — do not reorder.
-GO_CATEGORIES = ["explore", "read", "modify", "execute", "git", "web", "skills", "mcp", "none"]
+GO_CATEGORIES = ["explore", "read", "modify", "execute", "git", "web", "skills", "board", "mcp", "none"]
 GO_ROLES = ["coder", "researcher", "reviewer", "debugger", "devops"]
 GO_RISKS = ["safe", "medium", "critical"]
 
@@ -93,6 +94,18 @@ ID_VOCAB = [
     "koneksi", "skill", "test", "lulus", "verifikasi", "jelaskan", "apa", "kenapa",
     "gimana", "bagaimana", "apa bedanya", "kasih saran", "pendapat", "terima kasih",
     "jangan", "tanpa", "cukup", "langsung", "dulu", "dulu saja", "hanya", "saja",
+    # Board / kanban
+    "board", "kanban", "backlog", "kolom", "task board", "board_tasks", "pindahkan",
+    "assign", "issue", "in progress", "selesai",
+    # MCP / integrations
+    "mcp server", "postgres", "mysql", "slack", "jira", "linear", "puppeteer",
+    "filesystem", "read replica", "production", "query database",
+    # Web / browsing
+    "scrape", "screenshot", "browse", "tutorial", "pricing", "release notes",
+    "navigate", "klik", "tombol", "login", "dashboard",
+    # High-risk vocabulary
+    "sudo", "chmod", "rm -rf", "drop table", "drop database", "truncate", "force",
+    "overwrite", "disable", "secret", "credentials", "purge", "wipe", "destructive",
 ]
 
 
@@ -201,8 +214,10 @@ def distill_teacher(prompts):
     for i, p in enumerate(prompts):
         if p in cache:
             c = cache[p]
-            out.append(([float(x) for x in c["probs"]], float(c["needs_tools"])))
-            continue
+            if len(c["probs"]) == len(GO_CATEGORIES):  # invalidate stale category layout
+                out.append(([float(x) for x in c["probs"]], float(c["needs_tools"])))
+                continue
+            dirty = True  # stale entry — force re-distill below
         soft = None
         try:
             r = client.query_category_distribution(p)
@@ -244,8 +259,9 @@ def train(X, Y, epochs, lr=3e-3, seed=7):
     N = X.shape[0]
     W1 = (rng.standard_normal((HIDDEN_DIM, INPUT_DIM)) * 0.05).astype(np.float32)
     b1 = np.zeros(HIDDEN_DIM, dtype=np.float32)
-    WC = (rng.standard_normal((9, HIDDEN_DIM)) * 0.05).astype(np.float32)
-    bC = np.zeros(9, dtype=np.float32)
+    NUM_CATS = len(GO_CATEGORIES)
+    WC = (rng.standard_normal((NUM_CATS, HIDDEN_DIM)) * 0.05).astype(np.float32)
+    bC = np.zeros(NUM_CATS, dtype=np.float32)
     WT = (rng.standard_normal((HIDDEN_DIM, 1)) * 0.05).astype(np.float32)
     bT = np.zeros(1, dtype=np.float32)
     WR = (rng.standard_normal((5, HIDDEN_DIM)) * 0.05).astype(np.float32)
@@ -280,7 +296,7 @@ def train(X, Y, epochs, lr=3e-3, seed=7):
         P_del = 1 / (1 + np.exp(-del_l))
 
         # Gradients (mean CE)
-        G = (P_cat - T_cat) / N                       # (N, 9)
+        G = (P_cat - T_cat) / N
         gWC, gC = G.T @ H, G.sum(0)
         gH = G @ WC
         Gt = (P_tools - T_tools) / N                  # (N, 1)
@@ -419,10 +435,15 @@ def main():
     vocabulary = [w for w in vocabulary if not (w in seen or seen.add(w))]
     assert len(vocabulary) < INPUT_DIM, f"vocab too large: {len(vocabulary)}"
 
-    rows = list(RAKITKODE_DATASET) + list(RAKITKODE_DATASET_ID)
+    rows = (list(RAKITKODE_DATASET) + list(RAKITKODE_DATASET_ID)
+            + list(all_large_rows()))
+    # Dedupe prompts (keep first occurrence).
+    seen_p = set()
+    rows = [r for r in rows if not (r[0] in seen_p or seen_p.add(r[0]))]
     prompts = [r[0] for r in rows]
     print(f"corpus: {len(RAKITKODE_DATASET)} EN + {len(RAKITKODE_DATASET_ID)} ID "
-          f"= {len(rows)} prompts, vocab={len(vocabulary)}")
+          f"+ {len(all_large_rows())} large = {len(rows)} unique prompts, "
+          f"vocab={len(vocabulary)}")
 
     # Soft targets from the teacher (or hard labels).
     soft = [None] * len(prompts)
@@ -436,14 +457,20 @@ def main():
     T_cat, T_tools, T_role, T_risk, T_del = [], [], [], [], []
     for i, (_, cat, needs, role, risk, delegate) in enumerate(rows):
         ci = GO_CATEGORIES.index(cat)
-        hard = np.zeros(9, dtype=np.float32)
+        hard = np.zeros(len(GO_CATEGORIES), dtype=np.float32)
         hard[ci] = 1.0
         if soft[i] is not None:
             probs, nt = soft[i]
-            # Blend teacher soft distribution with the hard label (0.85/0.15).
-            t = 0.85 * np.array(probs, dtype=np.float32) + 0.15 * hard
-            t /= t.sum()
-            tools = 0.85 * nt + 0.15 * needs
+            soft_arr = np.array(probs, dtype=np.float32)
+            # Trust the teacher only when its argmax agrees with the curated
+            # hard label (e.g. 'board' is unknown to the 9-way teacher, so its
+            # soft distribution there must not override the hard label).
+            if int(np.argmax(soft_arr)) == ci:
+                t = 0.85 * soft_arr + 0.15 * hard
+                t /= t.sum()
+                tools = 0.85 * nt + 0.15 * needs
+            else:
+                t, tools = hard, needs
         else:
             t, tools = hard, needs
         role_oh = np.zeros(5, dtype=np.float32)
@@ -464,20 +491,59 @@ def main():
         "delegate": np.array(T_del, dtype=np.float32),
     }
 
-    print(f"training ({args.epochs} epochs)...")
-    params = train(X, Y, args.epochs)
+    # --- Stratified train/test split (85/15, deterministic) ---
+    rng = np.random.default_rng(42)
+    test_idx = []
+    for c in GO_CATEGORIES:
+        idxs = np.array([i for i, r in enumerate(rows) if r[1] == c])
+        n_test = max(1, int(round(len(idxs) * 0.15)))
+        test_idx.extend(rng.choice(idxs, size=n_test, replace=False).tolist())
+    test_mask = np.zeros(len(rows), dtype=bool)
+    test_mask[test_idx] = True
+    train_mask = ~test_mask
+    print(f"split: {int(train_mask.sum())} train / {int(test_mask.sum())} held-out test")
 
-    # Hold-out sanity eval on ID prompts specifically.
+    print(f"training ({args.epochs} epochs)...")
+    params = train(X[train_mask], {k: v[train_mask] for k, v in Y.items()}, args.epochs)
+
+    # --- Held-out eval harness: per-category accuracy + confusion pairs ---
     W1, b1, WC, bC, WT, bT, WR, bR, WK, bK, WD, bD = params
-    id_start = len(RAKITKODE_DATASET)
-    correct = 0
-    for i in range(id_start, len(prompts)):
-        _, cat_l, _, _, _, _ = forward(X[i : i + 1], *params)
+    cat_correct, cat_total = {}, {}
+    escalations, confusions = 0, []
+    risk_correct, risk_total = 0, 0
+    for i in np.where(test_mask)[0]:
+        _, cat_l, tools_l, role_l, risk_l, del_l = forward(X[i:i+1], *params)
         pred = GO_CATEGORIES[int(np.argmax(cat_l[0]))]
         want = rows[i][1]
+        probs = np.exp(cat_l[0] - cat_l[0].max())
+        probs /= probs.sum()
+        cnf = float(probs.max())
+        cat_total[want] = cat_total.get(want, 0) + 1
         if pred == want:
-            correct += 1
-    print(f"ID train-category accuracy: {correct}/{len(prompts) - id_start}")
+            cat_correct[want] = cat_correct.get(want, 0) + 1
+        else:
+            confusions.append((want, pred, cnf, prompts[i][:60]))
+        if cnf < 0.9:
+            escalations += 1
+        rp = GO_RISKS[int(np.argmax(risk_l[0]))]
+        if rp == RISK_MAP[rows[i][4]]:
+            risk_correct += 1
+        risk_total += 1
+    print("\n=== HELD-OUT EVAL (never trained on) ===")
+    tot_c, tot_n = 0, 0
+    for c in GO_CATEGORIES:
+        n = cat_total.get(c, 0)
+        k = cat_correct.get(c, 0)
+        tot_c += k
+        tot_n += n
+        print(f"  {c:8s}: {k}/{n}")
+    print(f"  OVERALL: {tot_c}/{tot_n} = {tot_c/max(tot_n,1):.1%} | "
+          f"escalation-rate {escalations}/{tot_n} | "
+          f"risk-acc {risk_correct}/{risk_total}")
+    if confusions:
+        print("  confusions:")
+        for want, pred, cnf, p in confusions[:8]:
+            print(f"    {want}->{pred} (cnf={cnf:.2f}): {p}")
 
     # Export.
     go_src = export_go(vocabulary, params)
