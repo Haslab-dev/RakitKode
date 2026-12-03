@@ -117,15 +117,15 @@ type stdioTransport struct {
 }
 
 // newStdioTransport spawns the MCP server subprocess and starts the read loop.
-func newStdioTransport(ctx context.Context, command string, args []string, env map[string]string) (*stdioTransport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+// The subprocess lifetime is managed by close()/DisconnectAll(), not the
+// caller's handshake ctx, so cancelling a startup timeout ctx after
+// ConnectAll returns does not kill long-lived MCP servers.
+func newStdioTransport(_ context.Context, command string, args []string, env map[string]string) (*stdioTransport, error) {
 	resolvedCmd, err := lookPathEnriched(command)
 	if err == nil {
 		command = resolvedCmd
 	}
-	cmd := exec.CommandContext(ctx, command, args...)
+	cmd := exec.Command(command, args...)
 	cmd.Env = mergeEnv(env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

@@ -146,8 +146,8 @@ func (m *Manager) initializeConnection(ctx context.Context, cfg ServerConfig, tr
 			"version": "1.0.0",
 		},
 	}
-	// The subprocess lives on ctx, so only the handshake gets the deadline —
-	// a wedged server fails connectServer instead of blocking the pass.
+	// Bound the handshake deadline on ctx; initializeConnection calls
+	// transport.close() on failure so a wedged server is cleaned up.
 	initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
 	res, err := transport.request(initCtx, "initialize", initParams)
 	cancelInit()
