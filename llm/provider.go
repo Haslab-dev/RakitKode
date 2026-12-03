@@ -443,6 +443,49 @@ func matchActiveProfile(list []ProviderProfile, providerID, baseURL string) *Pro
 	return nil
 }
 
+// profileListsModel reports whether models contains model, either bare or as
+// "profileID/model".
+func profileListsModel(models []string, profileID, model string) bool {
+	for _, m := range models {
+		if strings.EqualFold(m, model) || strings.EqualFold(profileID+"/"+m, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeProfiles drops from each profile's SelectedModels any model that
+// the profile's own catalog does not list while another profile's catalog
+// does. Such entries are stale cross-provider bindings (a GLM model picked
+// while an Anthropic profile was active) that route requests to the wrong
+// gateway with the wrong key. Models no catalog knows are kept (custom names).
+func sanitizeProfiles(list []ProviderProfile) []ProviderProfile {
+	owners := make(map[string][]string)
+	for _, p := range list {
+		for _, m := range p.AvailableModels {
+			k := strings.ToLower(m)
+			owners[k] = append(owners[k], p.ID)
+		}
+	}
+	for i := range list {
+		p := &list[i]
+		if len(p.AvailableModels) == 0 {
+			continue
+		}
+		kept := p.SelectedModels[:0]
+		for _, m := range p.SelectedModels {
+			if profileListsModel(p.AvailableModels, p.ID, m) || len(owners[strings.ToLower(m)]) == 0 {
+				kept = append(kept, m)
+				continue
+			}
+			log.Printf("[llm] dropping stale model %q from profile %q (%s): served by %v",
+				m, p.ID, p.Name, owners[strings.ToLower(m)])
+		}
+		p.SelectedModels = kept
+	}
+	return list
+}
+
 func (c *LLMClient) loadProfiles() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -451,7 +494,7 @@ func (c *LLMClient) loadProfiles() {
 	if err == nil {
 		var list []ProviderProfile
 		if json.Unmarshal(data, &list) == nil {
-			c.profiles = list
+			c.profiles = sanitizeProfiles(list)
 			// Restore the last explicitly chosen provider/model first.
 			//
 			// profiles.json was written on every model switch but never read
@@ -682,28 +725,235 @@ func (c *LLMClient) SyncProviderProfiles(incoming []ProviderProfile) ([]Provider
 }
 
 // normalizeReasoningEffort maps effort strings to provider-compatible values ("low", "medium", "high", "off").
+// normalizeReasoningEffort canonicalises the spelling of an effort level
+// without collapsing distinct levels: "max", "xhigh" and "high" are different
+// settings on providers that support them, so they must survive to
+// applyReasoningParams, which clamps per model.
 func normalizeReasoningEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "", "off", "none", "false", "0":
+	e := strings.ToLower(strings.TrimSpace(effort))
+	switch e {
+	case "", "none", "false", "0":
+		if e == "" {
+			return ""
+		}
 		return "off"
-	case "minimal", "low":
-		return "low"
-	case "medium":
-		return "medium"
-	case "high", "xhigh", "max":
-		return "high"
-	default:
-		return effort
 	}
+	return e
 }
 
 // SetActiveReasoningEffort sets the reasoning-effort hint sent with LLM
 // requests ("low"/"medium"/"high"/…). Empty or "off" sends nothing — many
 // gateways never stream reasoning deltas unless the request asks for them.
-func (c *LLMClient) SetActiveReasoningEffort(effort string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.reasoningEffort = effort
+
+// providerFamily classifies the target endpoint so reasoning requests use the
+// provider's native request fields instead of a one-size-fits-all
+// `reasoning_effort`, which most compatible gateways silently ignore.
+func providerFamily(providerID, baseURL, model string) string {
+	host := strings.ToLower(baseURL)
+	pid := strings.ToLower(providerID)
+	fam := "openai"
+	switch {
+	case pid == "openrouter" || strings.Contains(host, "openrouter.ai"):
+		fam = "openrouter"
+	case pid == "anthropic" || strings.Contains(host, "anthropic.com"):
+		fam = "anthropic"
+	case pid == "zhipu" || pid == "glm" || strings.Contains(host, "bigmodel.cn") || strings.Contains(host, ".z.ai"):
+		fam = "glm"
+	case pid == "deepseek" || strings.Contains(host, "deepseek.com"):
+		fam = "deepseek"
+	case pid == "qwen" || pid == "dashscope" || strings.Contains(host, "dashscope") || strings.Contains(host, "aliyuncs.com"):
+		fam = "qwen"
+	case pid == "gemini" || strings.Contains(host, "googleapis.com"):
+		fam = "gemini"
+	case pid == "mistral" || strings.Contains(host, "mistral.ai"):
+		fam = "mistral"
+	case pid == "moonshot" || strings.Contains(host, "moonshot."):
+		fam = "kimi"
+	case strings.Contains(host, "volces.com"):
+		fam = "doubao"
+	case strings.Contains(host, "xiaomi"):
+		fam = "mimo"
+	}
+	// Aggregators (and provider IDs we do not know) serve many vendors'
+	// models through one URL; infer the family from the model name there.
+	if fam == "openai" {
+		fam = modelFamily(model)
+	}
+	return fam
+}
+
+// modelFamily infers the request dialect from a model name. It is the single
+// source of truth for name-based routing: both the request path and the
+// capability registry resolve families through providerFamily, so they can
+// never disagree (a Claude model behind an aggregator used to be treated as
+// generic OpenAI and got a reasoning_effort that Anthropic ignores).
+func modelFamily(model string) string {
+	m := strings.ToLower(model)
+	switch {
+	case strings.HasPrefix(m, "glm-"):
+		return "glm"
+	case strings.HasPrefix(m, "deepseek-"):
+		return "deepseek"
+	case strings.HasPrefix(m, "qwen"):
+		return "qwen"
+	case strings.HasPrefix(m, "claude-"):
+		return "anthropic"
+	case strings.HasPrefix(m, "gemini-"):
+		return "gemini"
+	case strings.HasPrefix(m, "kimi-") || strings.HasPrefix(m, "moonshot"):
+		return "kimi"
+	case strings.HasPrefix(m, "minimax-"):
+		return "minimax"
+	case strings.HasPrefix(m, "grok-"):
+		return "grok"
+	case strings.HasPrefix(m, "mimo-"):
+		return "mimo"
+	case strings.HasPrefix(m, "ling-"):
+		return "ling"
+	case strings.HasPrefix(m, "doubao-"):
+		return "doubao"
+	case strings.HasPrefix(m, "mistral-"):
+		return "mistral"
+	}
+	return "openai"
+}
+
+// glmForcedThinking reports whether the GLM model always thinks and cannot
+// be switched off (Z.AI docs: GLM-5.3, GLM-5.3-Flash*, GLM-5.4).
+func glmForcedThinking(model string) bool {
+	m := strings.ToLower(model)
+	return m == "glm-5.3" || m == "glm-5.4" || strings.HasPrefix(m, "glm-5.3-flash")
+}
+
+// reasoningParamKeys lists every request field applyReasoningParams may
+// inject, so a rejected request can be retried without them.
+var reasoningParamKeys = []string{"reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_budget", "output_config", "chat_template_kwargs"}
+
+// applyReasoningParams writes the provider-native reasoning/thinking fields
+// into reqBody for effort and reports whether anything was injected. The
+// level is first clamped to what the model supports, so a stored "max" on a
+// model that tops out at "high" sends "high" rather than being dropped.
+//
+// Field dialects (provider docs + vendor preset tables; the level set per
+// model lives in reasoning_capability.go):
+//   - GLM:          thinking.type + reasoning_effort (low|medium|high)
+//   - DeepSeek:     thinking.type + reasoning_effort (low|high|max)
+//   - Doubao:       thinking.type + reasoning_effort (low|high)
+//   - Qwen:         enable_thinking + thinking_budget
+//   - MiMo:         thinking.type (on/off only)
+//   - Ling:         chat_template_kwargs.enable_thinking (on/off only)
+//   - Kimi:         chat_template_kwargs.thinking (on/off) + temperature
+//   - Anthropic:    thinking {type, budget_tokens} on the OpenAI-compat endpoint
+//   - OpenRouter:   reasoning.effort
+//   - OpenAI/Gemini/Grok/MiniMax/Mistral: reasoning_effort ("none" = off on Mistral)
+func applyReasoningParams(reqBody map[string]interface{}, family, model, effort string) bool {
+	if strings.TrimSpace(effort) == "" {
+		return false // unset means "provider default": send nothing
+	}
+	capb := ReasoningCapabilityForFamily(family, model)
+	level := NearestEffortLevel(capb, effort)
+	if level == "" {
+		return false
+	}
+	enabled := level != "off"
+	thinking := func(t string) map[string]interface{} {
+		return map[string]interface{}{"type": t}
+	}
+	switch family {
+	case "glm":
+		if !enabled {
+			if glmForcedThinking(model) {
+				return false
+			}
+			reqBody["thinking"] = thinking("disabled")
+			return true
+		}
+		reqBody["thinking"] = thinking("enabled")
+		reqBody["reasoning_effort"] = level
+		return true
+	case "deepseek", "doubao":
+		if !enabled {
+			reqBody["thinking"] = thinking("disabled")
+			return true
+		}
+		reqBody["thinking"] = thinking("enabled")
+		reqBody["reasoning_effort"] = level
+		return true
+	case "mimo":
+		if enabled {
+			reqBody["thinking"] = thinking("enabled")
+		} else {
+			reqBody["thinking"] = thinking("disabled")
+		}
+		return true
+	case "ling":
+		reqBody["chat_template_kwargs"] = map[string]interface{}{"enable_thinking": enabled}
+		return true
+	case "kimi":
+		reqBody["chat_template_kwargs"] = map[string]interface{}{"thinking": enabled}
+		// Vendor preset: non-thinking runs at 0.6, thinking runs at 1.0. An
+		// explicit temperature already on the request always wins.
+		if _, ok := reqBody["temperature"]; !ok {
+			if enabled {
+				reqBody["temperature"] = 1.0
+			} else {
+				reqBody["temperature"] = 0.6
+			}
+		}
+		return true
+	case "mistral":
+		if !enabled {
+			reqBody["reasoning_effort"] = "none"
+			return true
+		}
+		reqBody["reasoning_effort"] = level
+		return true
+	case "qwen":
+		reqBody["enable_thinking"] = enabled
+		if enabled {
+			budget := 1024
+			switch level {
+			case "high":
+				budget = 8192
+			case "medium":
+				budget = 4096
+			}
+			reqBody["thinking_budget"] = budget
+		}
+		return true
+	case "anthropic":
+		if !enabled {
+			return false
+		}
+		// OpenAI-compat endpoint: budget_tokens must stay below max_tokens.
+		budget := 1024
+		switch level {
+		case "medium":
+			budget = 4096
+		case "high":
+			budget = 16384
+		case "max":
+			budget = 32768
+		}
+		reqBody["thinking"] = map[string]interface{}{"type": "enabled", "budget_tokens": budget}
+		if mt, ok := reqBody["max_tokens"].(int); !ok || mt <= budget {
+			reqBody["max_tokens"] = budget + 8192
+		}
+		return true
+	case "openrouter":
+		if !enabled {
+			reqBody["reasoning"] = map[string]interface{}{"enabled": false}
+			return true
+		}
+		reqBody["reasoning"] = map[string]interface{}{"effort": level}
+		return true
+	default: // openai, gemini, grok, minimax, unknown gateways
+		if !enabled {
+			return false
+		}
+		reqBody["reasoning_effort"] = level
+		return true
+	}
 }
 
 func (c *LLMClient) SetActiveModel(providerID string, model string) {
@@ -713,6 +963,25 @@ func (c *LLMClient) SetActiveModel(providerID string, model string) {
 	for i := range c.profiles {
 		p := &c.profiles[i]
 		if p.ID == providerID {
+			// Guard against binding a model the chosen profile does not serve
+			// (e.g. a GLM model picked while an Anthropic profile is active):
+			// the request would go to the wrong gateway with the wrong key.
+			// Re-route to the profile whose catalog lists the model, if any.
+			if len(p.AvailableModels) > 0 && !profileListsModel(p.AvailableModels, p.ID, model) {
+				if owner := c.findProviderForModelLocked(model); owner != "" && owner != p.ID {
+					for j := range c.profiles {
+						if c.profiles[j].ID == owner {
+							log.Printf("[llm] model %q is not served by profile %q (%s); routing via profile %q (%s)",
+								model, p.ID, p.Name, owner, c.profiles[j].Name)
+							p = &c.profiles[j]
+							break
+						}
+					}
+				} else {
+					log.Printf("[llm] warning: model %q is not in the catalog of profile %q (%s @ %s)",
+						model, p.ID, p.Name, p.BaseURL)
+				}
+			}
 			c.providerID = p.ID
 			c.apiKey = p.APIKey
 			c.baseURL = p.BaseURL
@@ -908,11 +1177,17 @@ func (c *LLMClient) matchProviderProfile(query string) (*ProviderProfile, string
 // FindProviderForModel returns the provider ID that configured or owns this model,
 // or empty string if not found in profiles.
 func (c *LLMClient) FindProviderForModel(model string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.findProviderForModelLocked(model)
+}
+
+// findProviderForModelLocked is FindProviderForModel without locking. Caller
+// must hold c.mu (read or write).
+func (c *LLMClient) findProviderForModelLocked(model string) string {
 	if model == "" {
 		return ""
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 
 	// 1. Check if model has a prefix matching a profile ID or known provider
 	if idx := strings.Index(model, "/"); idx > 0 {
@@ -927,18 +1202,27 @@ func (c *LLMClient) FindProviderForModel(model string) string {
 		}
 	}
 
-	// 2. Check each profile's selected or available models
+	// 2. Score every profile: an explicit selection on a profile that also
+	//    lists the model (3) beats a profile that merely lists it (2), which
+	//    beats a profile that merely selected it (1). SelectedModels is only
+	//    "last picked here" state and can be polluted — a GLM model picked while
+	//    an Anthropic profile was active used to win here and send GLM requests
+	//    to api.anthropic.com with an Anthropic key (401).
+	best, bestScore := "", 0
 	for _, p := range c.profiles {
-		for _, m := range p.SelectedModels {
-			if strings.EqualFold(m, model) || strings.EqualFold(p.ID+"/"+m, model) {
-				return p.ID
-			}
+		score := 0
+		if profileListsModel(p.SelectedModels, p.ID, model) {
+			score = 1
 		}
-		for _, m := range p.AvailableModels {
-			if strings.EqualFold(m, model) || strings.EqualFold(p.ID+"/"+m, model) {
-				return p.ID
-			}
+		if profileListsModel(p.AvailableModels, p.ID, model) {
+			score += 2
 		}
+		if score > bestScore {
+			best, bestScore = p.ID, score
+		}
+	}
+	if best != "" {
+		return best
 	}
 
 	// 3. Check active model
@@ -1261,15 +1545,18 @@ func (c *LLMClient) ChatWithProviderStream(
 
 	// Normalize reasoning effort ("off", "low", "medium", "high") so gateways
 	// like OpenAI and OpenRouter never receive unsupported values (e.g. "max").
+	// An unset effort means "provider default" and must send nothing: GLM,
+	// DeepSeek and Qwen all think by default, and treating "" as "off" would
+	// otherwise disable thinking for users who never configured it.
+	family := providerFamily(targetProviderID, baseURL, model)
 	normEffort := normalizeReasoningEffort(reasoningEffort)
-	askReasoning := normEffort != "" && normEffort != "off"
-	if askReasoning {
-		reqBody["reasoning_effort"] = normEffort
-		if targetProviderID == "openrouter" || strings.Contains(baseURL, "openrouter") {
-			reqBody["reasoning"] = map[string]interface{}{
-				"effort": normEffort,
-			}
-		}
+	askReasoning := false
+	if strings.TrimSpace(reasoningEffort) != "" {
+		// Translate the hint into the provider family's native fields and
+		// clamp it to the model's supported levels. Most "OpenAI-compatible"
+		// gateways ignore a bare `reasoning_effort`, which is what made the
+		// setting look broken before.
+		askReasoning = applyReasoningParams(reqBody, family, model, normEffort)
 	}
 
 	reqCtx := ctx
@@ -1361,14 +1648,15 @@ func (c *LLMClient) ChatWithProviderStream(
 		// chat still works against strict gateways.
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		log.Printf("[llm] status %d with reasoning_effort=%q — retrying without it (provider=%q model=%q)",
+		log.Printf("[llm] status %d with reasoning params (effort=%q) — retrying without them (provider=%q model=%q)",
 			resp.StatusCode, normEffort, targetProviderID, model)
 		fallbackBody := make(map[string]interface{}, len(reqBody))
 		for k, v := range reqBody {
 			fallbackBody[k] = v
 		}
-		delete(fallbackBody, "reasoning_effort")
-		delete(fallbackBody, "reasoning")
+		for _, k := range reasoningParamKeys {
+			delete(fallbackBody, k)
+		}
 		askReasoning = false
 		if resp2, err2 := doRequest(fallbackBody); err2 == nil {
 			if resp2.StatusCode == http.StatusOK {
