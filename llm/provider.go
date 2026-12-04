@@ -279,6 +279,7 @@ func isLocalBaseURL(baseURL string) bool {
 type ProviderProfile struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
+	APIType         string   `json:"api_type,omitempty"` // "openai" (default) or "anthropic"
 	APIKey          string   `json:"api_key"`
 	BaseURL         string   `json:"base_url"`
 	Enabled         bool     `json:"enabled"`
@@ -666,6 +667,9 @@ func (c *LLMClient) SyncProviderProfiles(incoming []ProviderProfile) ([]Provider
 		if in.Name != "" {
 			p.Name = in.Name
 		}
+		if in.APIType != "" {
+			p.APIType = in.APIType
+		}
 		if in.APIKey != "" {
 			p.APIKey = in.APIKey
 		}
@@ -722,6 +726,87 @@ func (c *LLMClient) SyncProviderProfiles(incoming []ProviderProfile) ([]Provider
 		c.mu.Unlock()
 	}
 	return out, err
+}
+
+// SetProviderEnabled toggles a provider profile's enabled state and persists it.
+func (c *LLMClient) SetProviderEnabled(id string, enabled bool) (ProviderProfile, error) {
+	c.mu.Lock()
+	var updated ProviderProfile
+	found := false
+	for i := range c.profiles {
+		if c.profiles[i].ID == id {
+			c.profiles[i].Enabled = enabled
+			updated = c.profiles[i]
+			found = true
+			break
+		}
+	}
+	if !found {
+		c.mu.Unlock()
+		return ProviderProfile{}, fmt.Errorf("provider %q not found", id)
+	}
+	profilesCopy := make([]ProviderProfile, len(c.profiles))
+	copy(profilesCopy, c.profiles)
+	c.mu.Unlock()
+	if err := c.SaveProviderProfiles(profilesCopy); err != nil {
+		return updated, err
+	}
+	return updated, nil
+}
+
+// UpsertProviderProfile adds or replaces a provider profile by ID and persists it.
+func (c *LLMClient) UpsertProviderProfile(prof ProviderProfile) ([]ProviderProfile, error) {
+	c.mu.Lock()
+	replaced := false
+	for i := range c.profiles {
+		if c.profiles[i].ID == prof.ID {
+			c.profiles[i] = prof
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		c.profiles = append(c.profiles, prof)
+	}
+	profilesCopy := make([]ProviderProfile, len(c.profiles))
+	copy(profilesCopy, c.profiles)
+	c.mu.Unlock()
+	if err := c.SaveProviderProfiles(profilesCopy); err != nil {
+		return nil, err
+	}
+	return profilesCopy, nil
+}
+
+// RefreshProviderModels fetches the latest model list for a saved provider ID,
+// updates its AvailableModels (and SelectedModels if none were selected yet),
+// and persists the updated profile.
+func (c *LLMClient) RefreshProviderModels(ctx context.Context, id string) ([]string, error) {
+	c.mu.RLock()
+	var target ProviderProfile
+	found := false
+	for _, p := range c.profiles {
+		if p.ID == id {
+			target = p
+			found = true
+			break
+		}
+	}
+	c.mu.RUnlock()
+	if !found {
+		return nil, fmt.Errorf("provider %q not found", id)
+	}
+	models, err := c.FetchModelsWithType(ctx, target.APIKey, target.BaseURL, target.APIType)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) > 0 {
+		target.AvailableModels = models
+		if len(target.SelectedModels) == 0 {
+			target.SelectedModels = models
+		}
+		_, err = c.UpsertProviderProfile(target)
+	}
+	return models, err
 }
 
 // normalizeReasoningEffort maps effort strings to provider-compatible values ("low", "medium", "high", "off").
@@ -1234,14 +1319,21 @@ func (c *LLMClient) findProviderForModelLocked(model string) string {
 }
 
 func (c *LLMClient) FetchModels(ctx context.Context, apiKey string, baseURL string) ([]string, error) {
-	baseURL = strings.TrimRight(baseURL, "/")
+	return c.FetchModelsWithType(ctx, apiKey, baseURL, "")
+}
+
+// FetchModelsWithType fetches available models from an OpenAI-compatible or
+// Anthropic-compatible endpoint (plus Gemini / Ollama detection).
+func (c *LLMClient) FetchModelsWithType(ctx context.Context, apiKey string, baseURL string, apiType string) ([]string, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	apiType = strings.ToLower(strings.TrimSpace(apiType))
 
 	var reqURL string
 	headers := make(map[string]string)
 
-	isGemini := strings.Contains(baseURL, "googleapis.com") || strings.Contains(baseURL, "google") || strings.HasPrefix(apiKey, "AIza")
-	isAnthropic := strings.Contains(baseURL, "anthropic.com") || strings.HasPrefix(apiKey, "sk-ant")
-	isOllama := strings.Contains(baseURL, "11434") || strings.Contains(baseURL, "ollama")
+	isGemini := apiType == "" && (strings.Contains(baseURL, "googleapis.com") || strings.Contains(baseURL, "google") || strings.HasPrefix(apiKey, "AIza"))
+	isAnthropic := apiType == "anthropic" || (apiType == "" && (strings.Contains(baseURL, "anthropic.com") || strings.HasPrefix(apiKey, "sk-ant")))
+	isOllama := apiType == "" && (strings.Contains(baseURL, "11434") || strings.Contains(baseURL, "ollama"))
 
 	if isGemini {
 		if apiKey == "" {
@@ -1249,8 +1341,18 @@ func (c *LLMClient) FetchModels(ctx context.Context, apiKey string, baseURL stri
 		}
 		reqURL = "https://generativelanguage.googleapis.com/v1beta/models?key=" + apiKey
 	} else if isAnthropic {
-		reqURL = "https://api.anthropic.com/v1/models"
-		headers["x-api-key"] = apiKey
+		if baseURL == "" {
+			reqURL = "https://api.anthropic.com/v1/models"
+		} else if strings.HasSuffix(baseURL, "/models") {
+			reqURL = baseURL
+		} else if strings.HasSuffix(baseURL, "/v1") || strings.Contains(baseURL, "/v1/") {
+			reqURL = baseURL + "/models"
+		} else {
+			reqURL = baseURL + "/v1/models"
+		}
+		if apiKey != "" {
+			headers["x-api-key"] = apiKey
+		}
 		headers["anthropic-version"] = "2023-06-01"
 	} else if isOllama {
 		if baseURL == "" {
@@ -1261,8 +1363,8 @@ func (c *LLMClient) FetchModels(ctx context.Context, apiKey string, baseURL stri
 		if baseURL == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
-		if !strings.HasSuffix(baseURL, "/v1") && !strings.Contains(baseURL, "/v1/") && !strings.Contains(baseURL, "openrouter.ai") {
-			reqURL = baseURL + "/models"
+		if strings.HasSuffix(baseURL, "/models") {
+			reqURL = baseURL
 		} else {
 			reqURL = baseURL + "/models"
 		}
@@ -1319,13 +1421,17 @@ func (c *LLMClient) FetchModels(ctx context.Context, apiKey string, baseURL stri
 	// 1. Try Gemini structure
 	var geminiResp struct {
 		Models []struct {
-			Name        string `json:"name"`
-			DisplayName string `json:"displayName"`
+			Name            string `json:"name"`
+			DisplayName     string `json:"displayName"`
+			InputTokenLimit int    `json:"inputTokenLimit"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &geminiResp); err == nil && len(geminiResp.Models) > 0 {
 		for _, m := range geminiResp.Models {
 			cleanName := strings.TrimPrefix(m.Name, "models/")
+			if m.InputTokenLimit > 0 {
+				RegisterModelContextWindow(cleanName, m.InputTokenLimit)
+			}
 			models = append(models, cleanName)
 		}
 		return models, nil
@@ -1354,12 +1460,22 @@ func (c *LLMClient) FetchModels(ctx context.Context, apiKey string, baseURL stri
 	// 3. Try OpenAI / Anthropic / OpenRouter standard structure: { "data": [ { "id": "..." } ] }
 	var openAIResp struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			MaxModelLen   int    `json:"max_model_len"`
+			ContextWindow int    `json:"context_window"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &openAIResp); err == nil && len(openAIResp.Data) > 0 {
 		for _, m := range openAIResp.Data {
 			if m.ID != "" {
+				if cw := m.ContextLength; cw > 0 {
+					RegisterModelContextWindow(m.ID, cw)
+				} else if cw := m.MaxModelLen; cw > 0 {
+					RegisterModelContextWindow(m.ID, cw)
+				} else if cw := m.ContextWindow; cw > 0 {
+					RegisterModelContextWindow(m.ID, cw)
+				}
 				models = append(models, m.ID)
 			}
 		}

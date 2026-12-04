@@ -1,0 +1,127 @@
+package tui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+func TestProviderWizard_AddFetchEnableDisable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"test-model-a"},{"id":"test-model-b"}]}`))
+	}))
+	defer srv.Close()
+
+	e, sessID := setupTestEngineWithMCPAndSkills(t)
+	m := resize(New(e, sessID), 120, 35)
+
+	// Open /provider wizard
+	_, _ = m.handleSlashInput("/provider add")
+	if !m.providerWiz.open || m.providerWiz.mode != provModeType {
+		t.Fatalf("expected provider wizard open at type step, got open=%v mode=%v", m.providerWiz.open, m.providerWiz.mode)
+	}
+
+	// Select OpenAI-compatible (1)
+	_, _ = m.handleProviderWizardKey(tea.KeyPressMsg{Code: '1', Text: "1"})
+	if m.providerWiz.mode != provModeName {
+		t.Fatalf("expected provModeName, got %v", m.providerWiz.mode)
+	}
+
+	// Type name
+	m.providerWiz.nameInput = "MyProxy"
+	_, _ = m.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.providerWiz.mode != provModeEndpoint {
+		t.Fatalf("expected provModeEndpoint, got %v", m.providerWiz.mode)
+	}
+
+	// Set endpoint to mock server
+	m.providerWiz.urlInput = srv.URL + "/v1"
+	_, _ = m.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.providerWiz.mode != provModeKey {
+		t.Fatalf("expected provModeKey, got %v", m.providerWiz.mode)
+	}
+
+	// Submit API key -> triggers async fetch
+	m.providerWiz.keyInput = "sk-test"
+	_, cmd := m.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected async fetch command after API key")
+	}
+	msg := cmd()
+	updated, _ := m.Update(msg)
+	m2 := updated.(Model)
+	if len(m2.providerWiz.models) != 2 {
+		t.Fatalf("expected 2 fetched models, got %v (err=%s)", m2.providerWiz.models, m2.providerWiz.fetchErr)
+	}
+
+	// Save provider
+	_, _ = m2.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m2.providerWiz.mode != provModeList {
+		t.Fatalf("expected provModeList after save, got %v", m2.providerWiz.mode)
+	}
+
+	// Toggle enable/disable via /provider disable & enable
+	lines, _ := m2.handleSlashInput("/provider disable myproxy")
+	if !strings.Contains(stripAnsi(strings.Join(lines, "\n")), "enabled=false") {
+		t.Fatalf("expected enabled=false, got %v", lines)
+	}
+	lines, _ = m2.handleSlashInput("/provider enable myproxy")
+	if !strings.Contains(stripAnsi(strings.Join(lines, "\n")), "enabled=true") {
+		t.Fatalf("expected enabled=true, got %v", lines)
+	}
+}
+
+func TestMCPWizard_ParseCLIAndJSON(t *testing.T) {
+	e, sessID := setupTestEngineWithMCPAndSkills(t)
+	m := resize(New(e, sessID), 120, 35)
+
+	_, _ = m.handleSlashInput("/mcp add claude mcp add my-http --transport http https://mcp.example.com/mcp --header \"Authorization: Bearer tok\"")
+	if !m.mcpWiz.open || m.mcpWiz.mode != mcpModePreview || len(m.mcpWiz.parsed) != 1 {
+		t.Fatalf("expected MCP preview mode with 1 server, got open=%v mode=%v parsed=%v", m.mcpWiz.open, m.mcpWiz.mode, m.mcpWiz.parsed)
+	}
+	if m.mcpWiz.parsed[0].Name != "my-http" || m.mcpWiz.parsed[0].Type != "http" {
+		t.Fatalf("unexpected parsed MCP: %+v", m.mcpWiz.parsed[0])
+	}
+}
+
+func TestSkillsWizard_InstallFromLocalPath(t *testing.T) {
+	e, sessID := setupTestEngineWithMCPAndSkills(t)
+	m := resize(New(e, sessID), 120, 35)
+
+	srcDir := filepath.Join(t.TempDir(), "custom-lint")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "SKILL.md"), []byte("---\nname: custom-lint\ndescription: Custom linter\n---\n\nRun lint."), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, cmd := m.handleSlashInput("/skills install " + srcDir)
+	if cmd == nil {
+		t.Fatal("expected async install command")
+	}
+	msg := cmd()
+	updated, _ := m.Update(msg)
+	m2 := updated.(Model)
+	if m2.skillsWiz.errMsg != "" {
+		t.Fatalf("unexpected install error: %s", m2.skillsWiz.errMsg)
+	}
+	found := false
+	for _, s := range e.Skills() {
+		if s.Name == "custom-lint" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected custom-lint skill to be registered in engine")
+	}
+}

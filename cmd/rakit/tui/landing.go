@@ -109,8 +109,11 @@ func (m Model) renderLandingPage() string {
 	cmds := []struct{ cmd, desc string }{
 		{"/help", "List available slash commands & agent capabilities"},
 		{"/model", "Switch LLM model and provider interactively"},
+		{"/provider", "Add/import providers (OpenAI/Anthropic), fetch models, enable/disable"},
+		{"/mcp", "Manage & import MCP servers (Claude/OpenCode/Codex CLI or JSON)"},
+		{"/skills", "Browse & install skills from GitHub, URL, or local path"},
+		{"/usage", "Global & per-session usage stats by model and provider"},
 		{"/new", "Start a fresh session and clear context"},
-		{"/context", "Context window allocation and prompt cache status"},
 		{"/cost", "Calculate session token economics & cost savings"},
 	}
 	for _, c := range cmds {

@@ -113,6 +113,11 @@ type Model struct {
 	// /resume session picker
 	sessPicker sessionPicker
 
+	// interactive wizards (/provider, /mcp, /skills)
+	providerWiz providerWizard
+	mcpWiz      mcpWizard
+	skillsWiz   skillsWizard
+
 	// usage counters pulled from the session snapshot
 	tokensIn      int
 	tokensOut     int
@@ -129,7 +134,8 @@ type Model struct {
 	mcpTotal  int
 	mcpTools  int
 	skillCnt  int
-	effortSet string // last /effort value applied ("" = engine default)
+	effortSet string             // last /effort value applied ("" = engine default)
+	zaiQuota  llm.ZAIQuotaStatus // Z.AI Coding Plan quota (when active)
 
 	// tick counts spinner frames; it drives the rotating working verb.
 	tick int
@@ -172,7 +178,7 @@ func New(e *engine.Engine, sessionID string) Model {
 	sp := spinner.New(
 		spinner.WithSpinner(spinner.Spinner{
 			Frames: spinner.MiniDot.Frames,
-			FPS:    time.Second / 5,
+			FPS:    time.Second / 10,
 		}),
 		spinner.WithStyle(spinnerStyle),
 	)
@@ -224,11 +230,30 @@ func Run(e *engine.Engine, sessionID string) error {
 // reconnect, /compact) back into the transcript once the goroutine finishes.
 type noticeMsg struct{ lines []string }
 
+type zaiQuotaMsg struct{ status llm.ZAIQuotaStatus }
+
+func (m Model) fetchZAIQuotaCmd() tea.Cmd {
+	eng := m.eng
+	return func() tea.Msg {
+		if eng == nil || eng.LLM() == nil {
+			return nil
+		}
+		if _, _, ok := eng.LLM().ActiveZAIQuotaEndpoint(); !ok {
+			return zaiQuotaMsg{}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		st, _ := eng.LLM().FetchZAIQuota(ctx)
+		return zaiQuotaMsg{status: st}
+	}
+}
+
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		textarea.Blink,
 		m.spinner.Tick,
+		m.fetchZAIQuotaCmd(),
 	)
 }
 
@@ -247,6 +272,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendBlock(line)
 		}
 		m.pullSession()
+		return m, nil
+
+	case zaiQuotaMsg:
+		m.zaiQuota = msg.status
 		return m, nil
 
 	case spinner.TickMsg:
@@ -274,6 +303,82 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
+	case tea.PasteMsg:
+		if m.providerWiz.open {
+			switch m.providerWiz.mode {
+			case provModeName:
+				m.providerWiz.nameInput += msg.Content
+			case provModeEndpoint:
+				m.providerWiz.urlInput += msg.Content
+			case provModeKey:
+				m.providerWiz.keyInput += strings.TrimSpace(msg.Content)
+			case provModeModels:
+				if len(m.providerWiz.models) == 0 {
+					m.providerWiz.manualModels += msg.Content
+				}
+			}
+			return m, nil
+		}
+		if m.mcpWiz.open && m.mcpWiz.mode == mcpModeInput {
+			m.mcpWiz.rawInput += msg.Content
+			m.mcpWiz.parseErr = ""
+			return m, nil
+		}
+		if m.skillsWiz.open && m.skillsWiz.mode == skillModeInstall {
+			m.skillsWiz.sourceIn += strings.TrimSpace(msg.Content)
+			m.skillsWiz.errMsg = ""
+			return m, nil
+		}
+
+	case providerModelsFetchedMsg:
+		m.providerWiz.fetching = false
+		if msg.err != nil {
+			m.providerWiz.fetchErr = msg.err.Error()
+			m.providerWiz.statusMsg = "fetch failed: " + msg.err.Error()
+		} else if msg.forWizard {
+			m.providerWiz.models = msg.models
+			m.providerWiz.modelSel = 0
+			m.providerWiz.selected = make(map[string]bool)
+			for i, id := range msg.models {
+				if i < 5 {
+					m.providerWiz.selected[id] = true
+				}
+			}
+			m.providerWiz.statusMsg = fmt.Sprintf("fetched %d models", len(msg.models))
+		} else {
+			m.providerWiz.statusMsg = fmt.Sprintf("refreshed %d models", len(msg.models))
+			m.reloadProviderWizardList()
+		}
+		m.syncLayout()
+		return m, nil
+
+	case mcpSavedMsg:
+		m.mcpWiz.busy = false
+		if msg.err != nil {
+			m.mcpWiz.statusMsg = "error: " + msg.err.Error()
+			m.mcpWiz.parseErr = msg.err.Error()
+		} else {
+			m.mcpWiz.statusMsg = "saved & connected: " + strings.Join(msg.names, ", ")
+			m.mcpWiz.mode = mcpModeList
+			m.refreshEnvCache()
+			m.reloadMCPWizardList()
+		}
+		m.syncLayout()
+		return m, nil
+
+	case skillInstalledMsg:
+		m.skillsWiz.busy = false
+		if msg.err != nil {
+			m.skillsWiz.errMsg = msg.err.Error()
+		} else if msg.skill != nil {
+			m.skillsWiz.statusMsg = "installed skill: " + msg.skill.Name
+			m.skillsWiz.mode = skillModeList
+			m.refreshEnvCache()
+			m.reloadSkillsWizardList()
+		}
+		m.syncLayout()
+		return m, nil
+
 	case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseMotionMsg:
 		// Drop click, release, and motion events so they never leak into the textarea
 		return m, nil
@@ -294,6 +399,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case busEvent:
 		m.handleBusEvent(msg.ev)
+		if msg.ev.Type == events.AgentTurnEnd {
+			return m, m.fetchZAIQuotaCmd()
+		}
 		return m, nil
 	}
 
@@ -423,6 +531,7 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 				for _, line := range m.applyModelSwitch(model) {
 					m.appendBlock(line)
 				}
+				return true, m.fetchZAIQuotaCmd()
 			}
 			return true, nil
 		}
@@ -467,11 +576,28 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		}
 	}
 
+	if m.providerWiz.open {
+		handled, cmd := m.handleProviderWizardKey(msg)
+		m.syncLayout()
+		return handled, cmd
+	}
+	if m.mcpWiz.open {
+		handled, cmd := m.handleMCPWizardKey(msg)
+		m.syncLayout()
+		return handled, cmd
+	}
+	if m.skillsWiz.open {
+		handled, cmd := m.handleSkillsWizardKey(msg)
+		m.syncLayout()
+		return handled, cmd
+	}
+
 	if m.sessPicker.open {
 		if key == "ctrl+c" || key == "ctrl+d" {
 			return true, tea.Quit
 		}
 		m.handleSessionPickerKey(key)
+		m.syncLayout()
 		return true, nil
 	}
 
@@ -1096,6 +1222,15 @@ func (m *Model) overlayHeight() int {
 		}
 		n += rows + 3
 	}
+	if m.providerWiz.open {
+		n += 14
+	}
+	if m.mcpWiz.open {
+		n += 14
+	}
+	if m.skillsWiz.open {
+		n += 14
+	}
 	return n
 }
 
@@ -1150,7 +1285,17 @@ func (m Model) renderHeader() string {
 	if mw >= 72 {
 		pills = append(pills, wsPill)
 	}
-	if env := strings.TrimPrefix(m.envLabel(), "  ·  "); env != "" && mw >= 96 {
+	if eff, think := m.effortAndThinkingLabel(); eff != "" && mw >= 84 {
+		pills = append(pills, statusPillStyle.Render("◆ "+eff+" · "+think))
+	}
+	if m.zaiQuota.Available && mw >= 104 {
+		lvl := m.zaiQuota.Level
+		if lvl == "" {
+			lvl = "zai"
+		}
+		pills = append(pills, mcpPillStyle.Render(fmt.Sprintf("⚡ %s 5h:%.0f%% wk:%.0f%%", lvl, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)))
+	}
+	if env := strings.TrimPrefix(m.envLabel(), "  ·  "); env != "" && mw >= 120 {
 		pills = append(pills, mcpPillStyle.Render("⚡ "+env))
 	}
 	bar := strings.Join(pills, " ")
@@ -1184,7 +1329,13 @@ func (m Model) View() tea.View {
 	}
 
 	input := m.textarea.View()
-	if sp := m.renderSessionPicker(); sp != "" {
+	if pw := m.renderProviderWizard(); pw != "" {
+		input = lipgloss.JoinVertical(lipgloss.Left, pw, input)
+	} else if mw := m.renderMCPWizard(); mw != "" {
+		input = lipgloss.JoinVertical(lipgloss.Left, mw, input)
+	} else if sw := m.renderSkillsWizard(); sw != "" {
+		input = lipgloss.JoinVertical(lipgloss.Left, sw, input)
+	} else if sp := m.renderSessionPicker(); sp != "" {
 		input = lipgloss.JoinVertical(lipgloss.Left, sp, input)
 	} else if picker := m.renderModelPicker(); picker != "" {
 		input = lipgloss.JoinVertical(lipgloss.Left, picker, input)
@@ -1193,7 +1344,11 @@ func (m Model) View() tea.View {
 	} else if menu := m.renderSlashMenu(); menu != "" {
 		input = lipgloss.JoinVertical(lipgloss.Left, menu, input)
 	}
-	footer := m.inputBorderStyle().Render(input)
+	boxW := m.mainWidth() - 2
+	if boxW < 24 {
+		boxW = 24
+	}
+	footer := m.inputBorderStyle().Width(boxW).Render(input)
 
 	mainCol := lipgloss.JoinVertical(lipgloss.Left,
 		header,

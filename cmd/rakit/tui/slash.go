@@ -12,6 +12,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/Haslab-dev/RakitKode/agent"
 	"github.com/Haslab-dev/RakitKode/llm"
+	"github.com/Haslab-dev/RakitKode/mcp"
 )
 
 // command is one slash command.
@@ -75,7 +76,7 @@ var slashCommands = []command{
 	},
 	{
 		name:        "/mcp",
-		description: "MCP servers: /mcp [on|off|reconnect] [name]",
+		description: "MCP servers: interactive manager, or /mcp [add|on|off|reconnect|list]",
 		action:      actionMCP,
 	},
 	{
@@ -92,6 +93,11 @@ var slashCommands = []command{
 		name:        "/plugins",
 		description: "list plugins; /plugins install <marketplace> <id> | uninstall <id>",
 		action:      actionPlugins,
+	},
+	{
+		name:        "/provider",
+		description: "manage LLM providers: add (OpenAI/Anthropic), fetch models, enable/disable",
+		action:      actionProvider,
 	},
 	{
 		name:        "/queue",
@@ -114,6 +120,11 @@ var slashCommands = []command{
 		action:      actionUndo,
 	},
 	{
+		name:        "/usage",
+		description: "global & per-session token usage by model and provider: /usage [session|global|providers|models]",
+		action:      actionUsage,
+	},
+	{
 		name:        "/model",
 		description: "pick the model for this session (interactive)",
 		action:      nil, // special-cased in handleSlashInput: opens the picker
@@ -130,7 +141,7 @@ var slashCommands = []command{
 	},
 	{
 		name:        "/skills",
-		description: "list skills; /skills <name> shows details",
+		description: "skills browser & installer: /skills [install <url|path> | <name>]",
 		action:      actionSkills,
 	},
 	{
@@ -180,7 +191,7 @@ func (m *Model) filterCommands(query string) []slashItem {
 		return items
 	}
 	q := strings.ToLower(query)
-	var prefix, substring []slashItem
+	var prefix, substring, descMatch []slashItem
 	for _, it := range items {
 		name := strings.TrimPrefix(it.text, "/")
 		switch {
@@ -188,9 +199,15 @@ func (m *Model) filterCommands(query string) []slashItem {
 			prefix = append(prefix, it)
 		case strings.Contains(name, q):
 			substring = append(substring, it)
+		case strings.Contains(strings.ToLower(it.desc), q):
+			descMatch = append(descMatch, it)
 		}
 	}
-	return append(prefix, substring...)
+	out := append(prefix, substring...)
+	if len(out) == 0 {
+		out = append(out, descMatch...)
+	}
+	return out
 }
 
 // moveMenuSelection moves the highlight by delta, clamping.
@@ -529,6 +546,8 @@ func actionToggleYolo(m *Model) ([]string, tea.Cmd) {
 }
 
 // actionShowSessions lists the manager's sessions, marking the current one.
+// actionShowSessions lists sessions newest-first and opens the interactive
+// session picker so the user can move up/down and press enter to switch.
 func actionShowSessions(m *Model) ([]string, tea.Cmd) {
 	out := []string{headerStyle.Render("sessions")}
 	if m.mgr == nil {
@@ -538,6 +557,12 @@ func actionShowSessions(m *Model) ([]string, tea.Cmd) {
 	if len(sessions) == 0 {
 		return append(out, statusStyle.Render("  none saved")), nil
 	}
+	sort.SliceStable(sessions, func(i, j int) bool {
+		if !sessions[i].UpdatedAt.Equal(sessions[j].UpdatedAt) {
+			return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+		}
+		return sessions[i].ID < sessions[j].ID
+	})
 	for _, s := range sessions {
 		marker := " "
 		if s.ID == m.sessionID {
@@ -550,6 +575,7 @@ func actionShowSessions(m *Model) ([]string, tea.Cmd) {
 		out = append(out, fmt.Sprintf(" %s [%s] %-24s %-10s %d msgs",
 			marker, id, truncate(s.Name, 24), s.State, len(s.Messages)))
 	}
+	m.openSessionPicker()
 	return out, nil
 }
 
@@ -568,8 +594,11 @@ func actionStatus(m *Model) ([]string, tea.Cmd) {
 		out = append(out, fmt.Sprintf("  %-9s %s · %s", "session", id, sess.State))
 	}
 	out = append(out, fmt.Sprintf("  %-9s %s", "model", m.modelLabel()))
-	if m.effortSet != "" {
-		out = append(out, fmt.Sprintf("  %-9s %s", "effort", m.effortSet))
+	eff, think := m.effortAndThinkingLabel()
+	out = append(out, fmt.Sprintf("  %-9s %s · %s", "thinking", eff, think))
+	if m.zaiQuota.Available {
+		out = append(out, fmt.Sprintf("  %-9s %s (5h: %.0f%% · weekly: %.0f%%)",
+			"z.ai", m.zaiQuota.Level, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct))
 	}
 	usage := fmt.Sprintf("↑ %s  ↓ %s", formatTokens(int64(m.tokensIn)), formatTokens(int64(m.tokensOut)))
 	if m.contextTokens > 0 {
@@ -825,14 +854,73 @@ func wrapNames(names []string, width, indentSpaces int) string {
 	return b.String()
 }
 
-// actionSkills lists discovered skills, or shows one skill's details
-// (/skills <name>).
-func actionSkills(m *Model) ([]string, tea.Cmd) {
-	arg := ""
-	if args := m.slashArgs(); len(args) > 0 {
-		arg = args[0]
+// actionProvider opens the interactive provider manager (/provider), or handles
+// /provider add | enable <id> | disable <id> | fetch <id>.
+func actionProvider(m *Model) ([]string, tea.Cmd) {
+	if m.eng == nil || m.eng.LLM() == nil {
+		return []string{headerStyle.Render("providers"), statusStyle.Render("  no engine attached")}, nil
 	}
-	return skillLines(m, arg), nil
+	args := m.slashArgs()
+	if len(args) == 0 {
+		m.openProviderWizard()
+		return nil, nil
+	}
+	switch strings.ToLower(args[0]) {
+	case "add":
+		m.openProviderWizard()
+		m.providerWiz.mode = provModeType
+		return nil, nil
+	case "enable", "disable":
+		if len(args) < 2 {
+			return []string{errorStyle.Render("usage: /provider " + args[0] + " <id>")}, nil
+		}
+		enable := strings.ToLower(args[0]) == "enable"
+		p, err := m.eng.LLM().SetProviderEnabled(args[1], enable)
+		if err != nil {
+			return []string{errorStyle.Render("error: " + err.Error())}, nil
+		}
+		return []string{toolDotOKStyle.Render(fmt.Sprintf("✓ provider %s (%s) enabled=%v", p.Name, p.ID, p.Enabled))}, nil
+	case "fetch":
+		if len(args) < 2 {
+			return []string{errorStyle.Render("usage: /provider fetch <id>")}, nil
+		}
+		id := args[1]
+		return []string{statusStyle.Render("fetching latest models for " + id + "…")}, m.fetchProviderModelsCmd(id, "", "", "", false)
+	default:
+		m.openProviderWizard()
+		return nil, nil
+	}
+}
+
+// actionSkills opens the interactive skills browser/installer (/skills),
+// installs from URL/path (/skills install <src>), or shows one skill (/skills <name>).
+func actionSkills(m *Model) ([]string, tea.Cmd) {
+	args := m.slashArgs()
+	if len(args) == 0 {
+		if m.eng != nil {
+			m.openSkillsWizard()
+		}
+		return skillLines(m, ""), nil
+	}
+	if strings.ToLower(args[0]) == "install" {
+		if len(args) < 2 {
+			m.openSkillsWizard()
+			m.skillsWiz.mode = skillModeInstall
+			return nil, nil
+		}
+		src := strings.Join(args[1:], " ")
+		scope := "workspace"
+		if m.eng == nil || m.eng.Workspace() == "" {
+			scope = "global"
+		}
+		m.openSkillsWizard()
+		m.skillsWiz.mode = skillModeInstall
+		m.skillsWiz.sourceIn = src
+		m.skillsWiz.busy = true
+		m.skillsWiz.statusMsg = "installing skill…"
+		return []string{statusStyle.Render("installing skill from " + src + "…")}, m.installSkillCmd(src, scope)
+	}
+	return skillLines(m, args[0]), nil
 }
 
 // skillLines renders the /skills listing or one skill's detail. arg selects
@@ -884,14 +972,35 @@ func skillLines(m *Model, arg string) []string {
 	return out
 }
 
-// actionMCP renders the MCP server table and applies subcommands:
-// /mcp on|off <name>, /mcp reconnect.
+// actionMCP opens the interactive MCP manager (/mcp), or applies subcommands:
+// /mcp add [<cli|json>], /mcp on|off <name>, /mcp reconnect, /mcp list.
 func actionMCP(m *Model) ([]string, tea.Cmd) {
 	if m.eng == nil {
 		return []string{headerStyle.Render("mcp"), statusStyle.Render("  no engine attached")}, nil
 	}
 	args := m.slashArgs()
+	if len(args) == 0 {
+		m.openMCPWizard()
+		return m.mcpTable(), nil
+	}
 	switch {
+	case args[0] == "list":
+		return m.mcpTable(), nil
+	case args[0] == "add":
+		if len(args) == 1 {
+			m.openMCPWizard()
+			m.mcpWiz.mode = mcpModeInput
+			return nil, nil
+		}
+		raw := strings.Join(args[1:], " ")
+		parsed, err := mcp.ParseMCPInput(raw)
+		if err != nil {
+			return []string{errorStyle.Render("parse MCP failed: " + err.Error())}, nil
+		}
+		m.openMCPWizard()
+		m.mcpWiz.parsed = parsed
+		m.mcpWiz.mode = mcpModePreview
+		return nil, nil
 	case len(args) >= 1 && args[0] == "reconnect":
 		return []string{statusStyle.Render("reconnecting mcp servers…")}, m.mcpReconnectCmd()
 	case len(args) >= 2 && (args[0] == "on" || args[0] == "off"):
@@ -940,6 +1049,170 @@ func (m *Model) mcpTable() []string {
 	}
 	out = append(out, statusStyle.Render("  /mcp reconnect · /mcp on|off <name>"))
 	return out
+}
+
+// actionUsage renders global and per-session token usage aggregated by model and provider.
+func actionUsage(m *Model) ([]string, tea.Cmd) {
+	if m.eng == nil {
+		return []string{headerStyle.Render("usage"), statusStyle.Render("  no engine attached")}, nil
+	}
+	filter := ""
+	if args := m.slashArgs(); len(args) > 0 {
+		filter = strings.ToLower(args[0])
+	}
+
+	summary := m.eng.UsageSummary()
+	out := []string{headerStyle.Render("usage & token statistics")}
+
+	// 1. Current session
+	if filter == "" || filter == "session" || filter == "sessions" {
+		window := llm.ContextWindowFor(m.modelName)
+		ctxPct := 0.0
+		if window > 0 && m.contextTokens > 0 {
+			ctxPct = float64(m.contextTokens) / float64(window) * 100
+		}
+		out = append(out,
+			"",
+			brandStyle.Render("  Current Session"),
+			fmt.Sprintf("    %-14s %s", statusStyle.Render("model"), m.modelLabel()),
+			fmt.Sprintf("    %-14s %s in (%s cached) · %s out · %s ctx / %s (%.0f%%)",
+				statusStyle.Render("tokens"),
+				formatTokens(int64(m.tokensIn)),
+				formatTokens(int64(m.tokensCached)),
+				formatTokens(int64(m.tokensOut)),
+				formatTokens(int64(m.contextTokens)),
+				formatTokens(int64(window)),
+				ctxPct,
+			),
+		)
+		if m.estimatedCost > 0 {
+			out = append(out, fmt.Sprintf("    %-14s %s", statusStyle.Render("cost"), llm.FormatCost(m.estimatedCost)))
+		}
+		if m.zaiQuota.Available {
+			out = append(out, fmt.Sprintf("    %-14s %s (5h: %.0f%% · weekly: %.0f%%)",
+				statusStyle.Render("z.ai quota"), m.zaiQuota.Level, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct))
+		}
+	}
+
+	// 2. Global totals
+	if filter == "" || filter == "global" {
+		if totals, ok := summary["totals"].(map[string]interface{}); ok {
+			totTok := intVal(totals["total_tokens"])
+			pTok := intVal(totals["prompt_tokens"])
+			cTok := intVal(totals["completion_tokens"])
+			cached := intVal(totals["cached_tokens"])
+			sc := intVal(totals["session_count"])
+			tc := intVal(totals["turn_count"])
+			out = append(out,
+				"",
+				brandStyle.Render("  Global Totals"),
+				fmt.Sprintf("    %-14s %d sessions · %d turns", statusStyle.Render("activity"), sc, tc),
+				fmt.Sprintf("    %-14s %s total (%s in · %s cached · %s out)",
+					statusStyle.Render("tokens"),
+					formatTokens(int64(totTok)),
+					formatTokens(int64(pTok)),
+					formatTokens(int64(cached)),
+					formatTokens(int64(cTok)),
+				),
+			)
+		}
+	}
+
+	// 3. By Provider
+	if filter == "" || filter == "provider" || filter == "providers" {
+		if byProv, ok := summary["by_provider"].([]map[string]interface{}); ok && len(byProv) > 0 {
+			sort.Slice(byProv, func(i, j int) bool {
+				return intVal(byProv[i]["total_tokens"]) > intVal(byProv[j]["total_tokens"])
+			})
+			out = append(out, "", brandStyle.Render("  By Provider"))
+			for _, p := range byProv {
+				name, _ := p["provider"].(string)
+				tot := intVal(p["total_tokens"])
+				cached := intVal(p["cached_tokens"])
+				sc := intVal(p["sessions"])
+				out = append(out, fmt.Sprintf("    ● %-20s %8s total  (%s cached · %d sess)",
+					toolStyle.Render(truncate(name, 20)),
+					formatTokens(int64(tot)),
+					formatTokens(int64(cached)),
+					sc,
+				))
+			}
+		}
+	}
+
+	// 4. By Model
+	if filter == "" || filter == "model" || filter == "models" {
+		if byMod, ok := summary["by_model"].([]map[string]interface{}); ok && len(byMod) > 0 {
+			sort.Slice(byMod, func(i, j int) bool {
+				return intVal(byMod[i]["total_tokens"]) > intVal(byMod[j]["total_tokens"])
+			})
+			out = append(out, "", brandStyle.Render("  By Model"))
+			for _, mod := range byMod {
+				name, _ := mod["model"].(string)
+				prov, _ := mod["provider"].(string)
+				tot := intVal(mod["total_tokens"])
+				turns := intVal(mod["turns"])
+				sc := intVal(mod["sessions"])
+				out = append(out, fmt.Sprintf("    ⬡ %-26s %8s total  (%d turns · %d sess · %s)",
+					toolNameStyle.Render(truncate(name, 26)),
+					formatTokens(int64(tot)),
+					turns,
+					sc,
+					statusStyle.Render(prov),
+				))
+			}
+		}
+	}
+
+	// 5. Per-session breakdown (top 8 most active)
+	if filter == "" || filter == "session" || filter == "sessions" {
+		if bySess, ok := summary["by_session"].([]map[string]interface{}); ok && len(bySess) > 0 {
+			sort.Slice(bySess, func(i, j int) bool {
+				return intVal(bySess[i]["total_tokens"]) > intVal(bySess[j]["total_tokens"])
+			})
+			limit := len(bySess)
+			if limit > 8 && filter == "" {
+				limit = 8
+			}
+			out = append(out, "", brandStyle.Render("  Per Session"))
+			for _, s := range bySess[:limit] {
+				id, _ := s["id"].(string)
+				name, _ := s["name"].(string)
+				if name == "" {
+					name = truncate(id, 14)
+				}
+				mod, _ := s["model"].(string)
+				tot := intVal(s["total_tokens"])
+				turns := intVal(s["turns"])
+				mark := "  "
+				if id == m.sessionID {
+					mark = "❯ "
+				}
+				out = append(out, fmt.Sprintf("    %s%-18s %8s total  (%d turns · %s)",
+					mark,
+					truncate(name, 18),
+					formatTokens(int64(tot)),
+					turns,
+					statusStyle.Render(truncate(mod, 24)),
+				))
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func intVal(v interface{}) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	default:
+		return 0
+	}
 }
 
 // mcpToggle enables or disables one server and reconnects in the background.

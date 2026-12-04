@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ func newHTTPTransport(cfg ServerConfig) (*httpTransport, error) {
 	}
 	headers := map[string]string{}
 	for k, v := range cfg.Headers {
-		headers[k] = v
+		headers[k] = os.ExpandEnv(v)
 	}
 	if auth := cfg.Env["AUTHORIZATION"]; auth != "" {
 		headers["Authorization"] = auth

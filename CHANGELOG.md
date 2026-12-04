@@ -3,6 +3,27 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.8.0 — 2026-12-04
+
+### Added
+- **Interactive TUI Wizards & Importers (`cmd/rakit/tui/`)**:
+  - `/provider`: Add OpenAI-compatible or Anthropic-compatible providers, auto-fetch models on key entry, refresh latest models (`f`), enable/disable (`Space`/`e`), and delete (`d`).
+  - `/mcp`: Smart CLI (`claude mcp add`, `opencode mcp add`, `codex mcp add` — stdio & HTTP + `--bearer-token-env-var`) and JSON (`mcpServers`, object, array) importer (`mcp/import_parse.go`) with preview, toggle, and reconnect.
+  - `/skills`: Interactive skills browser & installer (`skills/install.go`) supporting GitHub repo/tree/blob URLs, raw `SKILL.md` URLs, local paths, and scope toggle (`workspace`/`global`).
+  - `/usage`: Global & per-session token usage report aggregated by model and provider (`llm` & `agent` metrics).
+- **Z.AI GLM Coding Plan Quota Monitor (`llm/zai_quota.go`)**:
+  - Automatically detects Z.AI / BigModel Coding Plan endpoints and displays 5-hour and weekly quota percentages in the TUI header, status bar, `/status`, and `/usage`.
+- **Automatic Context Window Detection (`llm/models.go`, `llm/provider.go`)**:
+  - Learns `context_length` / `max_model_len` / `inputTokenLimit` from `/models` metadata, parses `-1m`/`-512k`/`-256k` model suffixes, updates modern model families, and raises the unknown-model default to `512k`.
+- **Pandu-Micro Embedded Binary & 2048-dim Bilingual Router (`decisions/`, `scripts/`)**:
+  - Migrated from `weights_generated.go` + `model_weights.json` to compact `//go:embed weights.bin` (`PMW1` format), added 2048-dim word-bigram features, dropout regularization, and 118 Indonesian slang/code-switching edge cases (`80.2%` held-out accuracy).
+
+### Changed & Fixed
+- **TUI UX & Rendering (`cmd/rakit/tui/`)**:
+  - Full-width fixed bottom input dock, 10 FPS Braille animated loader with live phase (`running <tool>`, `thinking…`, `writing…`), effort & thinking indicators, distinct badges for Core Tools / `⚡ MCP` / `✦ SKILL` / `◈ SUBAGENT`, and description-fallback filtering in `/`.
+  - Fixed `Ctrl+O` to toggle both tool outputs and Thought blocks.
+  - Updated `/sessions` to sort newest-first and open the interactive session picker (`↑`/`↓`, `Enter` to switch).
+
 ## v0.7.0 — 2026-12-03
 
 ### Added

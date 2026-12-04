@@ -208,6 +208,7 @@ type toolInfo struct {
 	title    string // human label, e.g. "Bash", "Read", "server:tool"
 	argsText string // "(ls -la)" — rendered dim after the title
 	mcp      bool   // MCP-bridged tool (distinct color)
+	callKind string // "tool" | "mcp" | "skill" | "subagent"
 	state    toolState
 	result   string
 	diff     string
@@ -402,8 +403,13 @@ func (m *Model) refreshViewport() {
 // CommandCode-style. Keeping it out of the header avoids duplicate "thinking"
 // labels.
 func (m Model) activityLine() string {
+	eff, think := m.effortAndThinkingLabel()
+	effBadge := ""
+	if eff != "" {
+		effBadge = " · " + eff + " · " + think
+	}
 	if !m.busy {
-		return statusStyle.Render("● ready")
+		return statusStyle.Render("● ready" + effBadge)
 	}
 	elapsed := ""
 	if !m.turnStart.IsZero() {
@@ -412,8 +418,51 @@ func (m Model) activityLine() string {
 			elapsed = " · " + d.Truncate(time.Second).String()
 		}
 	}
+	phase := m.verb() + "…"
+	if rt := m.runningToolSummary(); rt != "" {
+		phase = "running " + rt + "…"
+	} else if m.cur.reasoning >= 0 && m.cur.text < 0 {
+		phase = "thinking…"
+	} else if m.cur.text >= 0 {
+		phase = "writing…"
+	}
 	return m.spinner.View() + statusStyle.Render(fmt.Sprintf(
-		" %s…  esc to interrupt%s · ↓ %s", m.verb(), elapsed, formatTokens(int64(m.tokensOut))))
+		" %s  esc to interrupt%s · ↓ %s%s", phase, elapsed, formatTokens(int64(m.tokensOut)), effBadge))
+}
+
+func (m Model) runningToolSummary() string {
+	for i := len(m.transcript) - 1; i >= 0; i-- {
+		b := m.transcript[i]
+		if b.kind == blockTool && b.tool != nil && b.tool.state == toolRunning {
+			if b.tool.callKind == "subagent" {
+				return "subagent " + b.tool.title
+			}
+			if b.tool.mcp {
+				return "mcp " + b.tool.title
+			}
+			return strings.ToUpper(b.tool.title)
+		}
+	}
+	return ""
+}
+
+func (m Model) effortAndThinkingLabel() (effort string, thinking string) {
+	eff := m.effortSet
+	if eff == "" && m.eng != nil && m.eng.LLM() != nil {
+		eff = m.eng.LLM().ActiveReasoningEffort()
+	}
+	if eff == "" {
+		eff = "auto"
+	}
+	think := "think:on"
+	if strings.EqualFold(eff, "off") || strings.EqualFold(eff, "none") {
+		think = "think:off"
+	} else if m.eng != nil && m.eng.LLM() != nil {
+		if cap := m.eng.LLM().ReasoningCapabilityForActive(); cap.Style == "none" {
+			think = "think:n/a"
+		}
+	}
+	return "effort:" + eff, think
 }
 
 // renderBlock renders one transcript entry.
@@ -477,6 +526,14 @@ func (m *Model) renderReasoningBlock(i int) string {
 		return reasoningStyle.Render(header) + "\n" + reasoningStyle.Render(indent(strings.Join(tail, "\n"), "│ "))
 	}
 
+	if !b.sealed && m.busy && m.cur.reasoning == i {
+		header := m.spinner.View() + " " + reasoningStyle.Render("Thinking…")
+		if b.content != "" {
+			body := reasoningStyle.Render(indent(strings.TrimRight(b.content, "\n"), "│ "))
+			return header + "\n" + body
+		}
+		return header
+	}
 	if b.reasoningOpen {
 		header := "⏺ Thought"
 		if b.thinkingDur > 0 {
@@ -519,18 +576,37 @@ func (m *Model) renderToolBlock(i int) string {
 		dotStyle = toolDotErrStyle
 	}
 
+	dot := dotStyle.Render("⏺")
+	if t.state == toolRunning {
+		dot = m.spinner.View()
+	}
+
 	head := t.title
-	if !t.mcp {
+	if !t.mcp && t.callKind != "subagent" && t.callKind != "skill" {
 		head = strings.ToUpper(head)
 	}
 	if t.state == toolRunning {
 		head += "…"
 	}
 	nameStyle := toolNameStyle
-	if t.mcp {
+	badge := ""
+	switch t.callKind {
+	case "mcp":
 		nameStyle = mcpStyle
+		badge = mcpPillStyle.Render("⚡ MCP") + " "
+	case "skill":
+		nameStyle = brandStyle
+		badge = statusPillStyle.Render("✦ SKILL") + " "
+	case "subagent":
+		nameStyle = headerStyle
+		badge = modePlanPillStyle.Render("◈ SUBAGENT") + " "
+	default:
+		if t.mcp {
+			nameStyle = mcpStyle
+			badge = mcpPillStyle.Render("⚡ MCP") + " "
+		}
 	}
-	line := dotStyle.Render("⏺") + " " + nameStyle.Render(head) + statusStyle.Render(t.argsText)
+	line := dot + " " + badge + nameStyle.Render(head) + statusStyle.Render(t.argsText)
 	if t.dur > 0 {
 		line += statusStyle.Render("  (" + t.dur.String() + ")")
 	}
@@ -795,19 +871,31 @@ func (m *Model) toggleReasoning() {
 	}
 }
 
-// toggleToolOutput toggles the selected tool block, else the newest finished
-// tool block (ctrl+o).
+// toggleToolOutput toggles the selected expandable block (tool output or
+// reasoning), else the newest finished tool or reasoning block (ctrl+o).
 func (m *Model) toggleToolOutput() {
 	if m.blockCursorActive && m.blockCursor >= 0 && m.blockCursor < len(m.transcript) {
-		if b := &m.transcript[m.blockCursor]; b.kind == blockTool && b.tool != nil && b.tool.state != toolRunning {
+		b := &m.transcript[m.blockCursor]
+		if b.kind == blockTool && b.tool != nil && b.tool.state != toolRunning {
 			b.tool.expanded = !b.tool.expanded
+			m.refreshViewport()
+			return
+		}
+		if b.kind == blockReasoning {
+			b.reasoningOpen = !b.reasoningOpen
 			m.refreshViewport()
 			return
 		}
 	}
 	for i := len(m.transcript) - 1; i >= 0; i-- {
-		if m.transcript[i].kind == blockTool && m.transcript[i].tool != nil && m.transcript[i].tool.state != toolRunning {
-			m.transcript[i].tool.expanded = !m.transcript[i].tool.expanded
+		b := &m.transcript[i]
+		if b.kind == blockTool && b.tool != nil && b.tool.state != toolRunning {
+			b.tool.expanded = !b.tool.expanded
+			m.refreshViewport()
+			return
+		}
+		if b.kind == blockReasoning {
+			b.reasoningOpen = !b.reasoningOpen
 			m.refreshViewport()
 			return
 		}
@@ -891,7 +979,9 @@ var toolTitles = map[string]string{
 	"toggle_plugin":   "TogglePlugin",
 	"learn_memory":    "Learn",
 	"recall_memory":   "Recall",
-	"invoke_subagent": "Task",
+	"invoke_subagent": "Subagent",
+	"manage_subagents": "Subagents",
+	"swarm":           "Swarm",
 	"index":           "Index",
 }
 
@@ -907,19 +997,28 @@ var toolArgKeys = map[string][]string{
 	"find":            {"pattern", "query"},
 	"glob":            {"pattern"},
 	"load_skill":      {"name", "skill"},
-	"invoke_subagent": {"description", "task"},
+	"create_skill":    {"name"},
+	"invoke_subagent": {"role", "description", "task"},
+	"swarm":           {"name", "action", "brief"},
 	"recall_memory":   {"query"},
 	"learn_memory":    {"content", "text"},
 }
 
 // newToolInfo builds the structured rendering payload for a tool call.
 func newToolInfo(name string, args map[string]any) *toolInfo {
-	info := &toolInfo{name: name, state: toolRunning, started: time.Now()}
+	info := &toolInfo{name: name, callKind: "tool", state: toolRunning, started: time.Now()}
 	if server, tool, ok := splitMCPName(name); ok {
 		info.mcp = true
+		info.callKind = "mcp"
 		info.title = server + ":" + tool
 		info.argsText = "  " + firstStringArg(args)
 		return info
+	}
+	switch name {
+	case "load_skill", "create_skill", "list_skills":
+		info.callKind = "skill"
+	case "invoke_subagent", "manage_subagents", "swarm":
+		info.callKind = "subagent"
 	}
 	title, ok := toolTitles[name]
 	if !ok {
@@ -927,9 +1026,13 @@ func newToolInfo(name string, args map[string]any) *toolInfo {
 	}
 	info.title = title
 	if keys, ok := toolArgKeys[name]; ok {
-		info.argsText = "(" + firstStringArg(args, keys...) + ")"
+		if a := firstStringArg(args, keys...); a != "" {
+			info.argsText = "(" + a + ")"
+		}
 	} else {
-		info.argsText = "  " + firstStringArg(args)
+		if a := firstStringArg(args); a != "" {
+			info.argsText = "  " + a
+		}
 	}
 	return info
 }
@@ -1142,6 +1245,9 @@ func (m Model) renderStatusBar() string {
 			cStyle = cacheDimStyle
 		}
 		right += fmt.Sprintf("  cache %s", cStyle.Render(fmt.Sprintf("%.0f%%", pct)))
+	}
+	if m.zaiQuota.Available {
+		right += fmt.Sprintf("  zai 5h:%.0f%% wk:%.0f%%", m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)
 	}
 	if m.estimatedCost > 0 {
 		costStr := llm.FormatCost(m.estimatedCost)
