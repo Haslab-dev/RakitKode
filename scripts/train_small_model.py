@@ -32,8 +32,9 @@ from dataset_en import RAKITKODE_DATASET, CATEGORIES, ROLES, RISK_LEVELS  # noqa
 from dataset_id import RAKITKODE_DATASET_ID  # noqa: E402
 from dataset_large import all_rows as all_large_rows  # noqa: E402
 from dataset_xl import RAKITKODE_DATASET_XL  # noqa: E402
+from dataset_id_edge import RAKITKODE_DATASET_ID_EDGE  # noqa: E402
 
-INPUT_DIM = 1024
+INPUT_DIM = 2048
 HIDDEN_DIM = 128
 TEMPERATURE = 0.8
 VERSION = "pandu-micro"
@@ -119,6 +120,23 @@ ID_VOCAB = [
 ]
 
 
+# Context-zoning markers emitted by decisions/small_model.go (extractSalientContext)
+# and common negation/advice phrases.
+CONTEXT_AND_NEGATION_VOCAB = [
+    "__has_code_block__", "__has_stacktrace__", "__has_git_diff__",
+    "tanpa ubah", "tanpa mengubah", "tanpa edit", "jangan pakai", "jangan jalankan",
+    "don't run", "don't edit", "without editing", "without changing",
+    "just explain", "cuma nanya", "cuma tanya", "hanya saran", "beri saran",
+    "saran refactor", "jawab dari pengetahuanmu",
+    # Colloquial Indonesian & code-switching tokens
+    "tolong", "tlg", "dong", "cuy", "bro", "bikin", "bikinin", "benerin", "betulin",
+    "jalanin", "liatin", "lihatin", "cariin", "hapusin", "ubahin", "gantiin",
+    "tampilin", "bacain", "pindahin", "tambahin", "cek-in", "commit-in", "stash-in",
+    "ga usah", "gak usah", "gak jadi", "mending", "pake", "lewat", "via",
+    "gmn", "knp", "ksh tau", "curl", "blame", "kompilasi", "googling",
+    "investigate", "security", "vulnerability", "keamanan", "codebase", "symbols",
+]
+
 # ----------------------------------------------------------------------------
 # Feature extraction — MUST mirror decisions/small_model.go byte-for-byte.
 # ----------------------------------------------------------------------------
@@ -171,6 +189,10 @@ def extract_features(text: str, vocabulary) -> np.ndarray:
                     tri = w[j : j + 3]
                     h = fnv1a_hash(tri) % num_hash_slots
                     vec[offset + h] += np.float32(0.5)
+        for j in range(len(words) - 1):
+            bg = "b:" + words[j] + " " + words[j + 1]
+            hb = fnv1a_hash(bg) % num_hash_slots
+            vec[offset + hb] += np.float32(0.5)
 
     norm = math.sqrt(float(np.sum(vec.astype(np.float64) ** 2)))
     if norm > 1e-6:
@@ -200,25 +222,26 @@ def sigmoid(x: float) -> float:
 def distill_teacher(prompts):
     """Returns list of (cat_probs dict, needs_tools) or None per prompt.
     Soft labels are cached in scripts/soft_labels_cache.json keyed by prompt
-    text, so re-runs only query prompts not seen before."""
-    api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    if not api_key:
-        print("[distill] TYPESAFE_API_KEY not set — using hard labels only")
-        return [None] * len(prompts)
-
-    teacher_root = ROOT.parent / "pandu-jev" / "research_decisions"
-    sys.path.insert(0, str(teacher_root))
-    try:
-        from teacher.jev_teacher import JevTeacherClient
-    except Exception as e:  # noqa: BLE001
-        print(f"[distill] teacher client unavailable ({e}) — hard labels only")
-        return [None] * len(prompts)
-
-    client = JevTeacherClient(api_key=api_key, timeout=20)
+    text, so re-runs only query prompts not seen before (and still use the
+    cache when TYPESAFE_API_KEY is unset)."""
     cache_path = Path(__file__).resolve().parent / "soft_labels_cache.json"
     cache = {}
     if cache_path.exists():
         cache = json.loads(cache_path.read_text())
+
+    api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    client = None
+    if api_key:
+        teacher_root = ROOT.parent / "pandu-jev" / "research_decisions"
+        sys.path.insert(0, str(teacher_root))
+        try:
+            from teacher.jev_teacher import JevTeacherClient
+            client = JevTeacherClient(api_key=api_key, timeout=20)
+        except Exception as e:  # noqa: BLE001
+            print(f"[distill] teacher client unavailable ({e}) — cache/hard labels only")
+    else:
+        print("[distill] TYPESAFE_API_KEY not set — using cached soft labels + hard fallback")
+
     out = []
     dirty = False
     for i, p in enumerate(prompts):
@@ -229,22 +252,23 @@ def distill_teacher(prompts):
                 continue
             dirty = True  # stale entry — force re-distill below
         soft = None
-        try:
-            r = client.query_category_distribution(p)
-            probs = r.get("probabilities") or {}
-            if probs:
-                vec = [float(probs.get(c, 0.0)) for c in GO_CATEGORIES]
-                nt = float(r.get("needs_tools", 1.0))
-                cache[p] = {"probs": vec, "needs_tools": nt}
-                dirty = True
-                soft = (vec, nt)
-        except Exception as e:  # noqa: BLE001
-            print(f"[distill] {i}: teacher failed ({e}) — hard label fallback")
+        if client is not None:
+            try:
+                r = client.query_category_distribution(p)
+                probs = r.get("probabilities") or {}
+                if probs:
+                    vec = [float(probs.get(c, 0.0)) for c in GO_CATEGORIES]
+                    nt = float(r.get("needs_tools", 1.0))
+                    cache[p] = {"probs": vec, "needs_tools": nt}
+                    dirty = True
+                    soft = (vec, nt)
+            except Exception as e:  # noqa: BLE001
+                print(f"[distill] {i}: teacher failed ({e}) — hard label fallback")
+            if (i + 1) % 10 == 0:
+                print(f"[distill] {i + 1}/{len(prompts)} distilled")
+            time.sleep(0.15)  # be polite to the endpoint
         out.append(soft)
-        if (i + 1) % 10 == 0:
-            print(f"[distill] {i + 1}/{len(prompts)} distilled")
-        time.sleep(0.15)  # be polite to the endpoint
-    if dirty:
+    if dirty and client is not None:
         cache_path.write_text(json.dumps(cache, indent=2))
         print(f"[distill] cache updated: {len(cache)} entries")
     return out
@@ -264,7 +288,7 @@ def forward(X, W1, b1, WC, bC, WT, bT, WR, bR, WK, bK, WD, bD):
     return H, cat_logits, tools_logit, role_logits, risk_logits, del_logit
 
 
-def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
+def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05, dropout=0.25):
     rng = np.random.default_rng(seed)
     N = X.shape[0]
     W1 = (rng.standard_normal((HIDDEN_DIM, INPUT_DIM)) * 0.05).astype(np.float32)
@@ -300,7 +324,18 @@ def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
     step = 0
 
     for epoch in range(epochs):
-        H, cat_l, tools_l, role_l, risk_l, del_l = forward(X, *params)
+        H_pre = np.maximum(X @ W1.T + b1, 0)  # (N, HIDDEN_DIM) ReLU
+        if dropout > 0.0:
+            drop_mask = (rng.random(H_pre.shape) >= dropout).astype(np.float32) / np.float32(1.0 - dropout)
+            H = H_pre * drop_mask
+        else:
+            H = H_pre
+        cat_logits = (H @ WC.T + bC) / TEMPERATURE
+        tools_logit = (H @ WT + bT) / TEMPERATURE
+        role_logits = (H @ WR.T + bR) / TEMPERATURE
+        risk_logits = (H @ WK.T + bK) / TEMPERATURE
+        del_logit = (H @ WD + bD) / TEMPERATURE
+        cat_l, tools_l, role_l, risk_l, del_l = cat_logits, tools_logit, role_logits, risk_logits, del_logit
         P_cat = np.exp(cat_l - cat_l.max(1, keepdims=True))
         P_cat /= P_cat.sum(1, keepdims=True)
         P_role = np.exp(role_l - role_l.max(1, keepdims=True))
@@ -317,7 +352,7 @@ def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
         Gt = (P_tools - T_tools) / N                  # (N, 1)
         gWT, gT = H.T @ Gt, Gt.sum(0)
         gH += Gt @ WT.T
-        Gr = (P_role - T_role) / N
+        Gr = 1.5 * (P_role - T_role) / N
         gWR, gR = Gr.T @ H, Gr.sum(0)
         gH += Gr @ WR
         Gk = (P_risk - T_risk) / N
@@ -327,8 +362,10 @@ def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
         gWD, gD = H.T @ Gd, Gd.sum(0)
         gH += Gd @ WD.T
 
-        # Through ReLU
-        gH_relu = gH * (H > 0)
+        # Through dropout + ReLU
+        if dropout > 0.0:
+            gH = gH * drop_mask
+        gH_relu = gH * (H_pre > 0)
         gW1, g1 = gH_relu.T @ X, gH_relu.sum(0)
 
         grads = [gW1, g1, gWC, gC, gWT, gT, gWR, gR, gWK, gK, gWD, gD]
@@ -355,6 +392,32 @@ def train(X, Y, epochs, lr=2e-3, seed=7, weight_decay=1e-3, label_smooth=0.05):
 # ----------------------------------------------------------------------------
 # Export.
 # ----------------------------------------------------------------------------
+
+def export_bin(vocabulary, params) -> bytes:
+    """Pack weights into compact PMW1 little-endian binary for Go //go:embed."""
+    import struct
+    W1, b1, WC, bC, WT, bT, WR, bR, WK, bK, WD, bD = params
+    buf = bytearray(b"PMW1")
+    buf += struct.pack(
+        "<5If",
+        INPUT_DIM,
+        HIDDEN_DIM,
+        len(GO_CATEGORIES),
+        len(GO_ROLES),
+        len(GO_RISKS),
+        TEMPERATURE,
+    )
+    ver_b = VERSION.encode("utf-8")
+    buf += struct.pack("<H", len(ver_b)) + ver_b
+    for str_list in (vocabulary, GO_CATEGORIES, GO_ROLES, GO_RISKS):
+        buf += struct.pack("<I", len(str_list))
+        for s in str_list:
+            sb = s.encode("utf-8")
+            buf += struct.pack("<H", len(sb)) + sb
+    for arr in (W1, b1, WC, bC, WT.flatten(), bT, WR, bR, WK, bK, WD.flatten(), bD):
+        buf += np.asarray(arr, dtype="<f4").tobytes()
+    return bytes(buf)
+
 
 def fmt_float32_matrix(m) -> str:
     rows = []
@@ -449,16 +512,19 @@ def main():
     ap.add_argument("--feedback", metavar="JSONL", default=None,
                     help="routing_feedback.jsonl from the agent runtime; "
                          "mined as weighted reinforcement examples")
+    ap.add_argument("--json", action="store_true",
+                    help="also export decisions/model_weights.json for inspection")
     args = ap.parse_args()
 
-    vocabulary = BASE_VOCAB + ID_VOCAB
+    vocabulary = BASE_VOCAB + ID_VOCAB + CONTEXT_AND_NEGATION_VOCAB
     # Dedupe, preserve order (Go walks this list per inference).
     seen = set()
     vocabulary = [w for w in vocabulary if not (w in seen or seen.add(w))]
     assert len(vocabulary) < INPUT_DIM, f"vocab too large: {len(vocabulary)}"
 
     rows = (list(RAKITKODE_DATASET) + list(RAKITKODE_DATASET_ID)
-            + list(all_large_rows()) + list(RAKITKODE_DATASET_XL))
+            + list(all_large_rows()) + list(RAKITKODE_DATASET_XL)
+            + list(RAKITKODE_DATASET_ID_EDGE))
     # Dedupe prompts (keep first occurrence).
     seen_p = set()
     rows = [r for r in rows if not (r[0] in seen_p or seen_p.add(r[0]))]
@@ -516,6 +582,7 @@ def main():
     prompts = [r[0] for r in rows]
     print(f"corpus: {len(RAKITKODE_DATASET)} EN + {len(RAKITKODE_DATASET_ID)} ID "
           f"+ {len(all_large_rows())} large + {len(RAKITKODE_DATASET_XL)} XL "
+          f"+ {len(RAKITKODE_DATASET_ID_EDGE)} ID-edge "
           f"= {len(rows)} unique prompts, vocab={len(vocabulary)}")
 
     # Soft targets from the teacher (or hard labels).
@@ -620,26 +687,28 @@ def main():
         for want, pred, cnf, p in confusions[:8]:
             print(f"    {want}->{pred} (cnf={cnf:.2f}): {p}")
 
-    # Export.
-    go_src = export_go(vocabulary, params)
-    (ROOT / "decisions" / "weights_generated.go").write_text(go_src)
-    weights_json = {
-        "version": VERSION,
-        "vocabulary": vocabulary,
-        "categories": GO_CATEGORIES,
-        "roles": GO_ROLES,
-        "risk_levels": GO_RISKS,
-        "temperature": TEMPERATURE,
-        "W1": W1.tolist(), "b1": b1.tolist(),
-        "W_cat": WC.tolist(), "b_cat": bC.tolist(),
-        "W_tools": WT.flatten().tolist(), "b_tools": bT.tolist(),
-        "W_role": WR.tolist(), "b_role": bR.tolist(),
-        "W_risk": WK.tolist(), "b_risk": bK.tolist(),
-        "W_delegate": WD.flatten().tolist(), "b_delegate": bD.tolist(),
-    }
-    (ROOT / "decisions" / "model_weights.json").write_text(
-        json.dumps(weights_json, indent=2))
-    print("exported: decisions/weights_generated.go + decisions/model_weights.json")
+    # Export compact binary for //go:embed.
+    bin_path = ROOT / "decisions" / "weights.bin"
+    bin_path.write_bytes(export_bin(vocabulary, params))
+    print(f"exported: decisions/weights.bin ({bin_path.stat().st_size:,} bytes)")
+    if args.json:
+        weights_json = {
+            "version": VERSION,
+            "vocabulary": vocabulary,
+            "categories": GO_CATEGORIES,
+            "roles": GO_ROLES,
+            "risk_levels": GO_RISKS,
+            "temperature": TEMPERATURE,
+            "W1": W1.tolist(), "b1": b1.tolist(),
+            "W_cat": WC.tolist(), "b_cat": bC.tolist(),
+            "W_tools": WT.flatten().tolist(), "b_tools": bT.tolist(),
+            "W_role": WR.tolist(), "b_role": bR.tolist(),
+            "W_risk": WK.tolist(), "b_risk": bK.tolist(),
+            "W_delegate": WD.flatten().tolist(), "b_delegate": bD.tolist(),
+        }
+        (ROOT / "decisions" / "model_weights.json").write_text(
+            json.dumps(weights_json, indent=2))
+        print("exported: decisions/model_weights.json")
 
 
 if __name__ == "__main__":

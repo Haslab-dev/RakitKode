@@ -1,11 +1,123 @@
 package decisions
 
 import (
+	_ "embed"
+	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
 	"time"
 )
+
+// SmallModelVersion identifies the embedded Pandu-Micro model.
+const SmallModelVersion = "pandu-micro"
+
+//go:embed weights.bin
+var embeddedWeightsBin []byte
+
+type panduWeights struct {
+	inputDim    int
+	hiddenDim   int
+	numCats     int
+	numRoles    int
+	numRisks    int
+	temperature float32
+	version     string
+	vocabulary  []string
+	categories  []string
+	roles       []string
+	risks       []string
+	w1          []float32
+	b1          []float32
+	wCat        []float32
+	bCat        []float32
+	wTools      []float32
+	bTools      float32
+	wRole       []float32
+	bRole       []float32
+	wRisk       []float32
+	bRisk       []float32
+	wDelegate   []float32
+	bDelegate   float32
+}
+
+var defaultWeights = mustParsePMW1(embeddedWeightsBin)
+
+func mustParsePMW1(data []byte) *panduWeights {
+	if len(data) < 28 || string(data[:4]) != "PMW1" {
+		panic("decisions: invalid embedded weights.bin header")
+	}
+	off := 4
+	readU32 := func() int {
+		v := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		return int(v)
+	}
+	readU16 := func() int {
+		v := binary.LittleEndian.Uint16(data[off : off+2])
+		off += 2
+		return int(v)
+	}
+	readF32 := func() float32 {
+		bits := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		return math.Float32frombits(bits)
+	}
+	readStr := func() string {
+		n := readU16()
+		s := string(data[off : off+n])
+		off += n
+		return s
+	}
+	readStrList := func() []string {
+		count := readU32()
+		out := make([]string, count)
+		for i := 0; i < count; i++ {
+			out[i] = readStr()
+		}
+		return out
+	}
+	readF32Slice := func(n int) []float32 {
+		out := make([]float32, n)
+		for i := 0; i < n; i++ {
+			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
+			off += 4
+		}
+		return out
+	}
+
+	w := &panduWeights{
+		inputDim:    readU32(),
+		hiddenDim:   readU32(),
+		numCats:     readU32(),
+		numRoles:    readU32(),
+		numRisks:    readU32(),
+		temperature: readF32(),
+		version:     readStr(),
+		vocabulary:  readStrList(),
+		categories:  readStrList(),
+		roles:       readStrList(),
+		risks:       readStrList(),
+	}
+	w.w1 = readF32Slice(w.hiddenDim * w.inputDim)
+	w.b1 = readF32Slice(w.hiddenDim)
+	w.wCat = readF32Slice(w.numCats * w.hiddenDim)
+	w.bCat = readF32Slice(w.numCats)
+	w.wTools = readF32Slice(w.hiddenDim)
+	w.bTools = readF32()
+	w.wRole = readF32Slice(w.numRoles * w.hiddenDim)
+	w.bRole = readF32Slice(w.numRoles)
+	w.wRisk = readF32Slice(w.numRisks * w.hiddenDim)
+	w.bRisk = readF32Slice(w.numRisks)
+	w.wDelegate = readF32Slice(w.hiddenDim)
+	w.bDelegate = readF32()
+
+	if off != len(data) {
+		panic(fmt.Sprintf("decisions: weights.bin size mismatch (parsed %d, total %d)", off, len(data)))
+	}
+	return w
+}
 
 // FullDecision aggregates all multi-head decisions evaluated in a single forward pass.
 type FullDecision struct {
@@ -30,6 +142,7 @@ type FullDecision struct {
 // and runs whenever Jev API key is missing or Jev API returns an error.
 type SmallNeuralEngine struct {
 	mu         sync.RWMutex
+	w          *panduWeights
 	vocabMap   map[string]int
 	categories []string
 	roles      []string
@@ -49,15 +162,17 @@ type SmallModelStats struct {
 
 // NewSmallNeuralEngine instantiates the embedded neural engine with compiled RLCD weights.
 func NewSmallNeuralEngine() *SmallNeuralEngine {
-	vMap := make(map[string]int, len(defaultVocabulary))
-	for i, w := range defaultVocabulary {
-		vMap[strings.ToLower(w)] = i
+	w := defaultWeights
+	vMap := make(map[string]int, len(w.vocabulary))
+	for i, word := range w.vocabulary {
+		vMap[strings.ToLower(word)] = i
 	}
 	return &SmallNeuralEngine{
+		w:          w,
 		vocabMap:   vMap,
-		categories: defaultCategories,
-		roles:      defaultRoles,
-		risks:      defaultRisks,
+		categories: w.categories,
+		roles:      w.roles,
+		risks:      w.risks,
 		stats: SmallModelStats{
 			CategoryCounts: make(map[string]int),
 			RoleCounts:     make(map[string]int),
@@ -110,16 +225,16 @@ func extractSalientContext(text string) string {
 	return clean
 }
 
-// ExtractFeatures converts raw prompt text into a 256-dimensional normalized feature vector
+// ExtractFeatures converts raw prompt text into a normalized feature vector
 // using deterministic FNV-1a hashing with context zoning and sub-linear dampening.
 func (s *SmallNeuralEngine) ExtractFeatures(text string) []float32 {
 	salient := extractSalientContext(text)
-	vec := make([]float32, SmallModelInputDim)
+	vec := make([]float32, s.w.inputDim)
 	lower := strings.ToLower(salient)
 	words := strings.Fields(lower)
 
 	// 1. Vocabulary keyword presence with sub-linear count dampening: 1.0 + ln(1 + count)
-	for i, w := range defaultVocabulary {
+	for i, w := range s.w.vocabulary {
 		if isWordMatch(lower, w) {
 			count := strings.Count(lower, w)
 			weight := 1.0 + math.Log(1.0+float64(count))
@@ -127,9 +242,9 @@ func (s *SmallNeuralEngine) ExtractFeatures(text string) []float32 {
 		}
 	}
 
-	// 2. Character trigram hashing into remaining slots
-	offset := len(defaultVocabulary)
-	numHashSlots := SmallModelInputDim - offset
+	// 2. Character trigram + word bigram hashing into remaining slots
+	offset := len(s.w.vocabulary)
+	numHashSlots := s.w.inputDim - offset
 	if numHashSlots > 0 {
 		for _, w := range words {
 			runes := []rune(w)
@@ -140,6 +255,11 @@ func (s *SmallNeuralEngine) ExtractFeatures(text string) []float32 {
 					vec[offset+int(h)] += 0.5
 				}
 			}
+		}
+		for j := 0; j < len(words)-1; j++ {
+			bg := "b:" + words[j] + " " + words[j+1]
+			hb := fnv1aHash(bg) % uint32(numHashSlots)
+			vec[offset+int(hb)] += 0.5
 		}
 	}
 
@@ -160,32 +280,33 @@ func (s *SmallNeuralEngine) ExtractFeatures(text string) []float32 {
 
 // ForwardRLCD computes the multi-head neural forward pass with RLCD temperature scaling.
 func (s *SmallNeuralEngine) ForwardRLCD(x []float32) (catProbs []float32, needsTools float32, roleProbs []float32, riskProbs []float32, delegateProb float32) {
-	// Hidden layer: 64 units
-	h1 := make([]float32, SmallModelHiddenDim)
-	for i := 0; i < SmallModelHiddenDim; i++ {
-		var sum float32 = weightsB1[i]
-		row := weightsW1[i]
-		for j := 0; j < SmallModelInputDim; j++ {
+	w := s.w
+	inDim := w.inputDim
+	hidDim := w.hiddenDim
+
+	h1 := make([]float32, hidDim)
+	for i := 0; i < hidDim; i++ {
+		sum := w.b1[i]
+		row := w.w1[i*inDim : (i+1)*inDim]
+		for j := 0; j < inDim; j++ {
 			sum += row[j] * x[j]
 		}
 		if sum > 0 {
 			h1[i] = sum
-		} else {
-			h1[i] = 0
 		}
 	}
 
-	temp := float32(SmallModelTemperature)
+	temp := w.temperature
 	if temp <= 0 {
 		temp = 1.0
 	}
 
-	// 1. Category Head: 9 classes
-	catLogits := make([]float32, SmallModelNumCats)
-	for i := 0; i < SmallModelNumCats; i++ {
-		var sum float32 = weightsBCat[i]
-		row := weightsWCat[i]
-		for j := 0; j < SmallModelHiddenDim; j++ {
+	// 1. Category Head
+	catLogits := make([]float32, w.numCats)
+	for i := 0; i < w.numCats; i++ {
+		sum := w.bCat[i]
+		row := w.wCat[i*hidDim : (i+1)*hidDim]
+		for j := 0; j < hidDim; j++ {
 			sum += row[j] * h1[j]
 		}
 		catLogits[i] = sum / temp
@@ -193,18 +314,18 @@ func (s *SmallNeuralEngine) ForwardRLCD(x []float32) (catProbs []float32, needsT
 	catProbs = softmaxF32(catLogits)
 
 	// 2. NeedsTools Head: 1 sigmoid output
-	var toolsLogit float32 = weightsBTools
-	for j := 0; j < SmallModelHiddenDim; j++ {
-		toolsLogit += weightsWTools[j] * h1[j]
+	toolsLogit := w.bTools
+	for j := 0; j < hidDim; j++ {
+		toolsLogit += w.wTools[j] * h1[j]
 	}
 	needsTools = sigmoidF32(toolsLogit / temp)
 
-	// 3. Role Head: 5 classes
-	roleLogits := make([]float32, SmallModelNumRoles)
-	for i := 0; i < SmallModelNumRoles; i++ {
-		var sum float32 = weightsBRole[i]
-		row := weightsWRole[i]
-		for j := 0; j < SmallModelHiddenDim; j++ {
+	// 3. Role Head
+	roleLogits := make([]float32, w.numRoles)
+	for i := 0; i < w.numRoles; i++ {
+		sum := w.bRole[i]
+		row := w.wRole[i*hidDim : (i+1)*hidDim]
+		for j := 0; j < hidDim; j++ {
 			sum += row[j] * h1[j]
 		}
 		roleLogits[i] = sum / temp
@@ -212,11 +333,11 @@ func (s *SmallNeuralEngine) ForwardRLCD(x []float32) (catProbs []float32, needsT
 	roleProbs = softmaxF32(roleLogits)
 
 	// 4. Safety Risk Head: 3 classes (safe, medium, critical)
-	riskLogits := make([]float32, SmallModelNumRisks)
-	for i := 0; i < SmallModelNumRisks; i++ {
-		var sum float32 = weightsBRisk[i]
-		row := weightsWRisk[i]
-		for j := 0; j < SmallModelHiddenDim; j++ {
+	riskLogits := make([]float32, w.numRisks)
+	for i := 0; i < w.numRisks; i++ {
+		sum := w.bRisk[i]
+		row := w.wRisk[i*hidDim : (i+1)*hidDim]
+		for j := 0; j < hidDim; j++ {
 			sum += row[j] * h1[j]
 		}
 		riskLogits[i] = sum / temp
@@ -224,9 +345,9 @@ func (s *SmallNeuralEngine) ForwardRLCD(x []float32) (catProbs []float32, needsT
 	riskProbs = softmaxF32(riskLogits)
 
 	// 5. Delegation Head: 1 sigmoid output
-	var delLogit float32 = weightsBDelegate
-	for j := 0; j < SmallModelHiddenDim; j++ {
-		delLogit += weightsWDelegate[j] * h1[j]
+	delLogit := w.bDelegate
+	for j := 0; j < hidDim; j++ {
+		delLogit += w.wDelegate[j] * h1[j]
 	}
 	delegateProb = sigmoidF32(delLogit / temp)
 
