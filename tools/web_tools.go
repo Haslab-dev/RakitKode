@@ -507,7 +507,19 @@ func configuredSearchBackends(explicit string) []string {
 func searchWithBackends(ctx context.Context, query string, limit int, explicitBackend string) ([]SearchResultItem, error) {
 	backends := configuredSearchBackends(explicitBackend)
 	var lastErr error
+	triedDDG := false
 	for _, backend := range backends {
+		if backend == "duckduckgo" || backend == "ddg" || backend == "" {
+			triedDDG = true
+		}
+		// Skip keyed backends whose credentials are missing — they can
+		// only fail, and skipping keeps the chain responsive.
+		if backend == "exa" && os.Getenv("EXA_API_KEY") == "" {
+			continue
+		}
+		if backend == "firecrawl" && os.Getenv("FIRECRAWL_API_KEY") == "" {
+			continue
+		}
 		var results []SearchResultItem
 		var err error
 		switch backend {
@@ -535,6 +547,16 @@ func searchWithBackends(ctx context.Context, query string, limit int, explicitBa
 		}
 		if err != nil {
 			lastErr = err
+		}
+	}
+	// Manual fallback: if no configured backend produced results and the
+	// keyless DuckDuckGo scrape wasn't part of the chain, try it as a last
+	// resort so the agent can still answer "search the internet" queries.
+	if !triedDDG {
+		if results, err := searchDuckDuckGo(ctx, query, limit); err == nil && len(results) > 0 {
+			return results, nil
+		} else if liteResults, liteErr := searchDuckDuckGoLite(ctx, query, limit); liteErr == nil && len(liteResults) > 0 {
+			return liteResults, nil
 		}
 	}
 	if lastErr != nil {
@@ -665,7 +687,7 @@ func parseMCPSearchResults(raw json.RawMessage, limit int) ([]SearchResultItem, 
 		IsError           bool `json:"isError"`
 		StructuredContent struct {
 			Results []mcpSearchItem `json:"results"`
-			Data    []mcpSearchItem `json:"data"`
+			Data    json.RawMessage `json:"data"`
 		} `json:"structuredContent"`
 		Content []struct {
 			Type string `json:"type"`
@@ -680,24 +702,52 @@ func parseMCPSearchResults(raw json.RawMessage, limit int) ([]SearchResultItem, 
 	}
 
 	items := payload.StructuredContent.Results
-	if len(items) == 0 {
-		items = payload.StructuredContent.Data
+	if len(items) == 0 && len(payload.StructuredContent.Data) > 0 {
+		// Firecrawl returns structuredContent.data as an object
+		// {web:[...], news:[...]}; other providers use a flat array.
+		var flat []mcpSearchItem
+		if json.Unmarshal(payload.StructuredContent.Data, &flat) == nil && len(flat) > 0 {
+			items = flat
+		} else {
+			var wrapped struct {
+				Web  []mcpSearchItem `json:"web"`
+				News []mcpSearchItem `json:"news"`
+			}
+			if json.Unmarshal(payload.StructuredContent.Data, &wrapped) == nil {
+				items = append(items, wrapped.Web...)
+				items = append(items, wrapped.News...)
+			}
+		}
 	}
 	if len(items) == 0 {
 		for _, c := range payload.Content {
 			if strings.TrimSpace(c.Text) == "" {
 				continue
 			}
+			// 1) JSON string payloads (e.g. Firecrawl wraps its response
+			// as a JSON string inside content[0].text with data.web[]).
 			var inner struct {
 				Results []mcpSearchItem `json:"results"`
-				Data    []mcpSearchItem `json:"data"`
+				Data    struct {
+					Web    []mcpSearchItem `json:"web"`
+					News   []mcpSearchItem `json:"news"`
+					Images []mcpSearchItem `json:"images"`
+				} `json:"data"`
 			}
 			if json.Unmarshal([]byte(c.Text), &inner) == nil {
 				if len(inner.Results) > 0 {
 					items = append(items, inner.Results...)
-				} else if len(inner.Data) > 0 {
-					items = append(items, inner.Data...)
+					continue
 				}
+				if len(inner.Data.Web) > 0 {
+					items = append(items, inner.Data.Web...)
+					continue
+				}
+			}
+			// 2) Plain-text "Title:/URL:" blocks (e.g. Exa returns
+			// human-readable search digests instead of JSON).
+			if parsed := parseTextSearchDigest(c.Text); len(parsed) > 0 {
+				items = append(items, parsed...)
 			}
 		}
 	}
@@ -738,4 +788,48 @@ func firstNonEmptySnippet(r mcpSearchItem) string {
 		}
 	}
 	return ""
+}
+
+// parseTextSearchDigest extracts results from a plain-text digest where
+// each entry is formatted as:
+//
+//	Title: <title>
+//	URL: <url>
+//	...extra lines (Published/Author/Highlights etc.)
+//	---
+//
+// This is the format Exa's MCP endpoint returns inside content[0].text.
+func parseTextSearchDigest(text string) []mcpSearchItem {
+	var out []mcpSearchItem
+	var cur mcpSearchItem
+	flush := func() {
+		if cur.URL != "" {
+			out = append(out, cur)
+		}
+		cur = mcpSearchItem{}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "" || line == "---":
+			flush()
+		case strings.HasPrefix(line, "Title:"):
+			if cur.Title != "" || cur.URL != "" {
+				flush()
+			}
+			cur.Title = strings.TrimSpace(strings.TrimPrefix(line, "Title:"))
+		case strings.HasPrefix(line, "URL:"):
+			cur.URL = strings.TrimSpace(strings.TrimPrefix(line, "URL:"))
+		default:
+			// Highlight/body lines feed the snippet.
+			if cur.URL != "" && cur.Snippet == "" && len(line) > 20 {
+				cur.Snippet = strings.Join(strings.Fields(line), " ")
+				if len(cur.Snippet) > 400 {
+					cur.Snippet = cur.Snippet[:400]
+				}
+			}
+		}
+	}
+	flush()
+	return out
 }
