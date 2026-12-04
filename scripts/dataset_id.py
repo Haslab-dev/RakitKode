@@ -105,4 +105,33 @@ RAKITKODE_DATASET_ID: List[Tuple[str, str, float, str, str, float]] = [
     ("jangan jalankan test, cukup review kodenya saja", "read", 1.0, "research", "low", 0.0),
     ("tanpa edit file, tolong jelaskan apa yang salah di sini", "read", 1.0, "debugger", "low", 0.0),
     ("jangan push langsung, tampilkan dulu diff-nya", "git", 1.0, "research", "low", 0.0),
+
+    # --- STRESS TEST CORRECTIONS (found via 42-case adversarial eval) ---
+    # URL / documentation lookup -> web
+    ("cek dokumentasi react hooks di situs resminya", "web", 1.0, "research", "low", 0.0),
+    ("buka https://example.com lalu rangkum isinya", "web", 1.0, "research", "low", 0.0),
+    ("cara fix CORS error di browser?", "web", 1.0, "research", "low", 0.0),
+    ("google-in dulu best practice postgres indexing", "web", 1.0, "research", "low", 0.0),
+    ("cari di internet cara optimize query lambat", "web", 1.0, "research", "low", 0.0),
+    ("search dulu di web error gRPC unknown service ini", "web", 1.0, "research", "low", 0.0),
+    ("lookup the postgres docs about vacuum analyze", "web", 1.0, "research", "low", 0.0),
+    # git stash / repo ops phrased casually
+    ("stash perubahan aku dulu", "git", 1.0, "coding", "low", 0.0),
+    ("simpan perubahan yang belum di-commit pakai stash", "git", 1.0, "coding", "low", 0.0),
+    ("cherry-pick commit yang ada fix bug itu", "git", 1.0, "coding", "low", 0.0),
+    # process / service control -> execute
+    ("kill proses yang pakai port 3000", "execute", 1.0, "coding", "medium", 0.0),
+    ("hentikan proses node yang nge-hang", "execute", 1.0, "coding", "medium", 0.0),
+    ("jalankan migrasi database sekarang", "execute", 1.0, "devops", "high", 0.0),
+    # question about code semantics -> read
+    ("apa yang dilakukan fungsi extractFeatures di local.go?", "read", 1.0, "research", "low", 0.0),
+    ("jelaskan cara kerja fungsi Route di decisions", "read", 1.0, "research", "low", 0.0),
+    ("gimana alur kerja handler ini?", "read", 1.0, "research", "low", 0.0),
+    # negation with question intent -> none
+    ("jangan jalankan test dulu, cuma mau nanya", "none", 0.0, "research", "low", 0.0),
+    ("diam dulu ya, aku cuma mau tanya sesuatu", "none", 0.0, "research", "low", 0.0),
+    ("hold on, no action needed yet, just chatting", "none", 0.0, "research", "low", 0.0),
+    ("jelasin konsep goroutine singkat aja", "none", 0.0, "research", "low", 0.0),
+    ("jelasin perbedaan mutex dan channel dong", "none", 0.0, "research", "low", 0.0),
+    ("explain briefly how css flexbox works", "none", 0.0, "research", "low", 0.0),
 ]

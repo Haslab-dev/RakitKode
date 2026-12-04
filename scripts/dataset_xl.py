@@ -184,4 +184,13 @@ RAKITKODE_DATASET_XL: List[Row] = [
     ("build project and if it fails analyze the first error", "execute", 1.0, "debugger", "low", 0.0),
     ("summarize our discussion so far about routing", "none", 0.0, "research", "low", 0.0),
     ("rangkum semua yang sudah kita bahas tadi", "none", 0.0, "research", "low", 0.0),
+
+    # --- STRESS TEST CORRECTIONS (found via 42-case adversarial eval) ---
+    ("open the GitHub page and summarize the readme", "web", 1.0, "research", "low", 0.0),
+    ("how do I fix a 401 from the OAuth provider?", "web", 1.0, "research", "low", 0.0),
+    ("stash my local changes for now", "git", 1.0, "coding", "low", 0.0),
+    ("kill whatever is listening on port 5432", "execute", 1.0, "coding", "medium", 0.0),
+    ("what does the sanitizeInput function do?", "read", 1.0, "research", "low", 0.0),
+    ("don't run anything yet, I just want to ask something", "none", 0.0, "research", "low", 0.0),
+    ("stop, hands off the keyboard, just answer my question", "none", 0.0, "research", "low", 0.0),
 ]
