@@ -17,3 +17,6 @@ node_modules/
 .rakitkode*
 rakitkode.json
 doc/
+
+# agent worktrees created by the harness
+.worktrees/
