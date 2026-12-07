@@ -699,11 +699,11 @@ func (e *Engine) ReasoningEffort(effort string) { e.llmClient.SetActiveReasoning
 
 func (e *Engine) hasProvider() bool {
 	cfg := e.llmClient.GetConfig()
-	if cfg.Model != "" && (cfg.APIKey != "" || isLocalBaseURL(cfg.BaseURL) || providerEnvKey(cfg.ProviderID) != "") {
+	if cfg.Model != "" && (cfg.APIKey != "" || llm.AllowsEmptyAPIKey(cfg.ProviderID, cfg.BaseURL) || providerEnvKey(cfg.ProviderID) != "") {
 		return true
 	}
 	for _, p := range e.llmClient.GetProviderProfiles() {
-		if p.Enabled && (p.APIKey != "" || isLocalBaseURL(p.BaseURL) || providerEnvKey(p.ID) != "") {
+		if p.Enabled && (p.APIKey != "" || llm.AllowsEmptyAPIKey(p.ID, p.BaseURL) || providerEnvKey(p.ID) != "") {
 			return true
 		}
 	}
@@ -716,11 +716,4 @@ func providerEnvKey(providerID string) string {
 		return os.Getenv(sp.EnvKey)
 	}
 	return ""
-}
-
-func isLocalBaseURL(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	return strings.Contains(raw, "localhost") || strings.Contains(raw, "127.0.0.1")
 }

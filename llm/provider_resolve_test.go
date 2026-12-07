@@ -110,3 +110,21 @@ func TestMatchProviderProfileOrdering(t *testing.T) {
 		t.Fatalf("empty query must not match: %v", p)
 	}
 }
+
+func TestAllowsEmptyAPIKey(t *testing.T) {
+	if !IsLocalBaseURL("http://172.28.1.80:8000/v1") {
+		t.Fatal("expected LAN IP 172.28.1.80 to be treated as local/private")
+	}
+	if !IsLocalBaseURL("http://192.168.1.50:11434/v1") {
+		t.Fatal("expected LAN IP 192.168.1.50 to be treated as local/private")
+	}
+	if !AllowsEmptyAPIKey("prov-1796627024285", "http://172.28.1.80:8000/v1") {
+		t.Fatal("expected custom LAN provider to allow empty API key")
+	}
+	if !AllowsEmptyAPIKey("prov-custom-gw", "https://my-gateway.internal/v1") {
+		t.Fatal("expected custom provider with BaseURL to allow empty API key")
+	}
+	if AllowsEmptyAPIKey("openai", "https://api.openai.com/v1") {
+		t.Fatal("expected built-in OpenAI provider to require an API key")
+	}
+}

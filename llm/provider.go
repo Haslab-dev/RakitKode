@@ -12,6 +12,8 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -269,11 +271,45 @@ type ProviderConfig struct {
 	RequiresKey  bool   `json:"requires_key"`
 }
 
-// isLocalBaseURL reports whether the endpoint is a local inference server
-// that legitimately needs no API key (Ollama, LM Studio, llama.cpp, vLLM…).
-func isLocalBaseURL(baseURL string) bool {
-	u := strings.ToLower(baseURL)
-	return strings.Contains(u, "localhost") || strings.Contains(u, "127.0.0.1") || strings.Contains(u, "[::1]") || strings.HasPrefix(u, "unix://")
+// IsLocalBaseURL reports whether the endpoint is a local or private/LAN inference
+// server that legitimately needs no API key (localhost, loopback, unix socket,
+// RFC1918 private IPs, link-local, or .local mDNS).
+func IsLocalBaseURL(baseURL string) bool {
+	u := strings.ToLower(strings.TrimSpace(baseURL))
+	if u == "" {
+		return false
+	}
+	if strings.HasPrefix(u, "unix://") {
+		return true
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return strings.Contains(u, "localhost") || strings.Contains(u, "127.0.0.1") || strings.Contains(u, "[::1]")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	return false
+}
+
+// AllowsEmptyAPIKey reports whether providerID/baseURL is allowed to send
+// requests without an API key (local/LAN servers, keyless built-in providers,
+// or user-added custom providers with an explicit BaseURL).
+func AllowsEmptyAPIKey(providerID, baseURL string) bool {
+	if IsLocalBaseURL(baseURL) {
+		return true
+	}
+	if sp, ok := SupportedProviders[providerID]; ok {
+		return !sp.RequiresKey
+	}
+	return strings.TrimSpace(baseURL) != ""
 }
 
 type ProviderProfile struct {
@@ -704,7 +740,7 @@ func (c *LLMClient) SyncProviderProfiles(incoming []ProviderProfile) ([]Provider
 	// Heal a keyless active profile (e.g. the pre-config default) by adopting
 	// the first enabled profile that has a key and models — same policy as
 	// loadProfiles — so a stale default never sends keyless requests.
-	if c.apiKey == "" && !isLocalBaseURL(c.baseURL) {
+	if c.apiKey == "" && !AllowsEmptyAPIKey(c.providerID, c.baseURL) {
 		for _, p := range merged {
 			if p.Enabled && p.APIKey != "" && len(p.SelectedModels) > 0 {
 				c.providerID = p.ID
@@ -1626,9 +1662,9 @@ func (c *LLMClient) ChatWithProviderStream(
 		apiKey = os.Getenv(SupportedProviders[targetProviderID].EnvKey)
 	}
 
-	// Fail fast with an actionable message instead of a remote 401: a keyless
-	// request only makes sense for local servers (Ollama, LM Studio, …).
-	if apiKey == "" && !isLocalBaseURL(baseURL) {
+	// Fail fast with an actionable message instead of a remote 401: built-in
+	// cloud providers require a key, while local/LAN and custom endpoints may run keyless.
+	if apiKey == "" && !AllowsEmptyAPIKey(targetProviderID, baseURL) {
 		envHint := SupportedProviders[targetProviderID].EnvKey
 		return nil, fmt.Errorf(
 			"no API key configured for provider %q (model %q). Add the key in Settings → Providers, or set the %s environment variable",
