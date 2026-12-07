@@ -1297,6 +1297,21 @@ func (c *LLMClient) matchProviderProfile(query string) (*ProviderProfile, string
 
 // FindProviderForModel returns the provider ID that configured or owns this model,
 // or empty string if not found in profiles.
+func (c *LLMClient) hasProviderPrefix(prefix string) bool {
+	lp := strings.ToLower(prefix)
+	if _, ok := SupportedProviders[lp]; ok {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, p := range c.profiles {
+		if strings.ToLower(p.ID) == lp || strings.ToLower(p.Name) == lp {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *LLMClient) FindProviderForModel(model string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1310,12 +1325,19 @@ func (c *LLMClient) findProviderForModelLocked(model string) string {
 		return ""
 	}
 
-	// 1. Check if model has a prefix matching a profile ID or known provider
+	// 1. Check if model has a prefix matching a profile ID or known provider.
+	// If the prefixed profile has a populated AvailableModels catalog that does
+	// NOT include the bare model, fall through so the actual owning profile wins.
 	if idx := strings.Index(model, "/"); idx > 0 {
 		prefix := strings.ToLower(model[:idx])
+		bare := model[idx+1:]
 		for _, p := range c.profiles {
 			if strings.ToLower(p.ID) == prefix || strings.ToLower(p.Name) == prefix {
-				return p.ID
+				if len(p.AvailableModels) == 0 || profileListsModel(p.AvailableModels, p.ID, bare) {
+					return p.ID
+				}
+				model = bare
+				break
 			}
 		}
 		if _, ok := SupportedProviders[prefix]; ok {
@@ -1607,6 +1629,8 @@ func (c *LLMClient) ChatWithModelStreamDetailed(
 			providerID = pID
 			if strings.HasPrefix(strings.ToLower(model), strings.ToLower(pID)+"/") {
 				model = model[len(pID)+1:]
+			} else if prefix, bare := splitModelID(model); prefix != "" && c.hasProviderPrefix(prefix) {
+				model = bare
 			}
 		} else if pID, bareModel := splitModelID(targetModel); pID != "" {
 			providerID = pID

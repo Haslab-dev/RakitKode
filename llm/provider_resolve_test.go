@@ -128,3 +128,30 @@ func TestAllowsEmptyAPIKey(t *testing.T) {
 		t.Fatal("expected built-in OpenAI provider to require an API key")
 	}
 }
+
+func TestFindProviderForModelReroutesStalePrefix(t *testing.T) {
+	c := newResolveTestClient(t)
+	c.mu.Lock()
+	c.profiles = []ProviderProfile{
+		{
+			ID:              "prov-zai",
+			Name:            "Z.AI",
+			BaseURL:         "https://api.z.ai/api/coding/paas/v4",
+			AvailableModels: []string{"glm-5.3-flash"},
+		},
+		{
+			ID:              "prov-local",
+			Name:            "Model Kantor Local",
+			BaseURL:         "http://172.28.1.80:8000/v1",
+			AvailableModels: []string{"model-lokal"},
+		},
+	}
+	c.mu.Unlock()
+
+	if got := c.FindProviderForModel("prov-zai/model-lokal"); got != "prov-local" {
+		t.Fatalf("expected stale prefix prov-zai/model-lokal to re-route to prov-local, got %q", got)
+	}
+	if got := c.FindProviderForModel("prov-zai/glm-5.3-flash"); got != "prov-zai" {
+		t.Fatalf("expected prov-zai/glm-5.3-flash to stay on prov-zai, got %q", got)
+	}
+}
