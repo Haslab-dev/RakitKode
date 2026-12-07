@@ -3,6 +3,16 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.8.1 — 2026-12-07
+
+### Fixed
+- **Keyless LAN/Private & Custom Provider Support (`llm/provider.go`, `engine/engine.go`)**:
+  - Added `IsLocalBaseURL` and `AllowsEmptyAPIKey` so loopback, `.local`/`.localhost`, RFC1918 private IPs, link-local, unix sockets, and custom providers with an explicit `BaseURL` can run without an API key.
+- **Stale Provider Prefix Re-routing (`llm/provider.go`)**:
+  - Updated `FindProviderForModel` and `ChatWithModelStreamDetailed` to fall through and strip stale provider prefixes when the prefixed profile's `AvailableModels` catalog does not list the model, allowing the actual owning profile to handle it.
+- **Formatting & Git Hygiene (`llm/zai_quota.go`, `cmd/rakit/tui/transcript.go`, `.gitignore`)**:
+  - Applied `gofmt` to `llm/zai_quota.go` and `cmd/rakit/tui/transcript.go` to pass CI formatting checks, and ignored `.worktrees/`.
+
 ## v0.8.0 — 2026-12-04
 
 ### Added
