@@ -13,10 +13,10 @@ import (
 // ZAIQuotaStatus holds usage quota percentages for a Z.AI GLM Coding Plan account.
 type ZAIQuotaStatus struct {
 	Available     bool    `json:"available"`
-	Level         string  `json:"level,omitempty"`       // lite | pro | max
-	FiveHourPct   float64 `json:"five_hour_pct"`         // 0..100
-	WeeklyPct     float64 `json:"weekly_pct"`            // 0..100
-	TimeLimitPct  float64 `json:"time_limit_pct"`        // 0..100 (MCP/web search quota)
+	Level         string  `json:"level,omitempty"` // lite | pro | max
+	FiveHourPct   float64 `json:"five_hour_pct"`   // 0..100
+	WeeklyPct     float64 `json:"weekly_pct"`      // 0..100
+	TimeLimitPct  float64 `json:"time_limit_pct"`  // 0..100 (MCP/web search quota)
 	FiveHourReset string  `json:"five_hour_reset,omitempty"`
 	Error         string  `json:"error,omitempty"`
 }
