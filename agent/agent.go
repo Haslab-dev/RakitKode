@@ -152,7 +152,8 @@ type Session struct {
 	PendingTools     []ContentBlock      `json:"pending_tools,omitempty"`
 	PendingQuestions []tools.AskQuestion `json:"pending_questions,omitempty"`
 	Dialect               string               `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
-	PinnedTools           []llm.ToolDefinition `json:"-"`                 // sticky per-session tools for KV-cache prefix stability
+	PinnedTools           []llm.ToolDefinition `json:"-"` // sticky per-session tools for KV-cache prefix stability
+	PinnedTier            string               `json:"-"`
 	LastPrefixFingerprint string               `json:"-"`
 	// ContextTokens is the provider-reported prompt size of the last request
 	// (real context window usage; 0 until the first model call of a session).
@@ -2479,8 +2480,13 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			m.mu.RLock()
 			var pinned []llm.ToolDefinition
 			if sess != nil && len(sess.PinnedTools) > 0 {
-				pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
-				copy(pinned, sess.PinnedTools)
+				// Allow one-way escalation from fast -> reasoning (e.g. if user
+				// activates /goal or a complex task mid-session) so update_tasks/task
+				// become available without flipping back and forth.
+				if !(sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning")) {
+					pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
+					copy(pinned, sess.PinnedTools)
+				}
 			}
 			m.mu.RUnlock()
 
@@ -2536,6 +2542,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					m.mu.Lock()
 					sess.PinnedTools = make([]llm.ToolDefinition, len(toolDefs))
 					copy(sess.PinnedTools, toolDefs)
+					sess.PinnedTier = turnTier
 					m.mu.Unlock()
 				}
 			}
