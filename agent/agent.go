@@ -2517,6 +2517,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 						isHeavyAux := strings.HasPrefix(name, "computer_") ||
 							strings.HasPrefix(name, "board") ||
 							name == "schedule" || name == "cancel_schedule" || name == "list_schedules" ||
+							name == "task" || name == "invoke_subagent" ||
 							name == "select_subagent" || name == "list_subagents" || name == "get_subagent_output"
 						if isHeavyAux && !strings.Contains(lp, strings.SplitN(name, "_", 2)[0]) {
 							continue
@@ -6526,7 +6527,8 @@ Instruction precedence: this system prompt defines your identity and rules for t
   - Dynamic Task Replacement (ZCode semantics): Calling update_tasks with a new list of tasks completely replaces the active checklist. When all prior tasks are completed and the user provides follow-up instructions, changes requirements, or gives a new objective, IMMEDIATELY call update_tasks with a fresh task breakdown for the new objective (or pass tasks: [] to reset). Never let stale completed tasks from an old objective linger into a new turn.
   - This powers the live floating collapsible checklist and progress tracker above the chat in the user interface.
 - Subagents as "Garbage Collectors" (task / invoke_subagent / select_subagent):
-  - Delegate research, search, codebase exploration, or subtasks using the task tool (or invoke_subagent).
+  - Delegate ONLY for broad multi-file exploration (> 5 unknown files) or large independent engineering subtasks.
+  - NEVER spawn a subagent when the user already names <= 3 files or asks to compare/explain specific functions — read them directly in parallel in 1 turn.
   - When delegating research or search, a subagent is spawned with its own isolated context window.
   - The subagent can run dozens of searches, greps, and dead ends.
   - When finished, the subagent's full context is discarded ("garbage collected"), returning only a concise summary or schema-validated structured output (output_schema) to the parent agent, keeping your master context clean and efficient.
