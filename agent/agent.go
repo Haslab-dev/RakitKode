@@ -2353,7 +2353,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		dialect := sess.Dialect
 		sysContent += projectCtx
 		sysContent += skillsCtx
-		if orchCtx != "" {
+		if orchCtx != "" && turnTier != "fast" {
 			sysContent += "\n\n" + orchCtx
 		}
 		if memCtx != "" {
@@ -2518,7 +2518,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 							strings.HasPrefix(name, "board") ||
 							name == "schedule" || name == "cancel_schedule" || name == "list_schedules" ||
 							name == "task" || name == "invoke_subagent" ||
-							name == "select_subagent" || name == "list_subagents" || name == "get_subagent_output"
+							name == "select_subagent" || name == "list_subagents" || name == "get_subagent_output" ||
+							name == "update_tasks" || name == "todo" || name == "ask"
 						if isHeavyAux && !strings.Contains(lp, strings.SplitN(name, "_", 2)[0]) {
 							continue
 						}
@@ -2539,7 +2540,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				}
 			}
 		}
-		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v)", sessionID, turnNum, len(toolDefs), jevRouted)
+		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v tier=%s)", sessionID, turnNum, len(toolDefs), jevRouted, turnTier)
 
 		volatileContent := ""
 		if len(volatileParts) > 0 {
@@ -3449,7 +3450,13 @@ func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string,
 
 	if sess != nil && !m.isToolAllowedForSession(sess, block.Name) {
 		m.emitToolStart(sessionID, block, currentTurn)
-		err := fmt.Errorf("tool %q is blocked for %s agents (this role is restricted by permissions: read_only=%v, allow_bash=%v)", block.Name, sess.RoleFilter, sess.ReadOnly, sess.AllowBash)
+		var err error
+		switch block.Name {
+		case "task", "invoke_subagent", "select_subagent", "get_subagent_output", "list_subagents":
+			err = fmt.Errorf("subagent delegation (%s) is disabled for this direct task — call read, read_multiple, index, or search directly in parallel instead", block.Name)
+		default:
+			err = fmt.Errorf("tool %q is blocked for %s agents (this role is restricted by permissions: read_only=%v, allow_bash=%v)", block.Name, sess.RoleFilter, sess.ReadOnly, sess.AllowBash)
+		}
 		contentStr := fmt.Sprintf("<tool_use_error>%v</tool_use_error>", err)
 		m.emitToolEnd(sessionID, block, contentStr, nil, true, currentTurn)
 		_ = m.appendToolResult(sessionID, block, contentStr, true)
@@ -4375,6 +4382,11 @@ func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.
 	for _, kw := range reasoningKeywords {
 		if strings.Contains(p, kw) {
 			return "reasoning"
+		}
+	}
+	for _, kw := range []string{"bandingkan", "compare", "jelaskan", "explain", "baca ", "read ", "cek "} {
+		if strings.Contains(p, kw) {
+			return "fast"
 		}
 	}
 	if dec.NeedsTools > 0 && dec.NeedsTools < 0.40 {
@@ -6308,6 +6320,23 @@ func (m *Manager) isToolAllowedForSession(sess *Session, toolName string) bool {
 	if sess == nil {
 		return true
 	}
+	// If fast-tier pruning already pinned a focused toolset without subagent
+	// delegation tools, block hallucinated calls to them from system prompt text.
+	if len(sess.PinnedTools) > 0 {
+		switch toolName {
+		case "task", "invoke_subagent", "select_subagent", "get_subagent_output", "list_subagents", "update_tasks", "todo", "ask":
+			found := false
+			for _, pt := range sess.PinnedTools {
+				if pt.Function.Name == toolName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
 	allowBash := sess.AllowBash
 	readOnly := sess.ReadOnly
 	role := sess.RoleFilter
@@ -6501,37 +6530,18 @@ Instruction precedence: this system prompt defines your identity and rules for t
   - multiedit: {"path": "existing/file.ext", "edits": [{"old_string": "...", "new_string": "..."}]} (atomic multi-patch in a single file)
   - bash: {"command": "..."}
   - python_eval: {"code": "..."}
-  - ask: {"questions": [{"id": "...", "question": "...", "options"?: ["..."]}]}
   - search: {"pattern": "...", "path"?: "..."}
   - web_fetch: {"url": "https://..."} (fast HTTP fetch & markdown extractor; preferred for web documentation)
   - web_search: {"query": "...", "limit"?: 5} (fast web search engine; returns titles, links, snippets)
   - find: {"path": "glob-pattern", "cwd"?: "..."}
   - git_status: {}
-  - update_tasks: {"tasks": [{"id": "1", "title": "...", "status": "pending|in_progress|completed", "active_form"?: "..."}]}
-  - invoke_subagent: {"task": "...", "subagent"?: "auto|<name>", "block"?: false, "timeout"?: 60}
-  - select_subagent: {"task": "..."}
-  - get_subagent_output: {"subagent_id": "...", "block"?: false, "timeout"?: 30}
-  - list_subagents: {}
   - background_shell: {"command": "...", "cwd"?: "..."}
-  - schedule: {"duration_seconds": 60, "prompt": "...", "task_id"?: "..."}
-  - cancel_schedule: {"schedule_id": "..."}
-  - list_schedules: {}
 - CRITICAL: On any tool_use_error, NEVER repeat the identical call. Inspect the error and adapt your arguments or approach.
 - Context Efficiency (MANDATORY):
   - Use the index tool FIRST on source files to inspect their structure and exact line ranges before reading with start_line/end_line. This dramatically saves context tokens and improves reasoning accuracy.
   - For multiple edits to a single file, ALWAYS prefer multiedit over multiple sequential edit calls.
 - Task Planning & Progress Tracking (update_tasks):
-  - For ANY multi-step task, feature implementation, refactoring, or multi-phase prompt: ALWAYS call update_tasks at the start to declare your plan as sequential tasks.
-  - Automatic Goal Decomposition: Whenever a goal or plan is set (or displayed under "Goal: ..."), you MUST immediately decompose it into sequential, atomic tasks by calling update_tasks as your first action before modifying code.
-  - Keep tasks updated as you work: mark tasks 'in_progress' with active_form (e.g. 'Writing StatusBadge.tsx...', 'Running npm test...'), and 'completed' once verified.
-  - Dynamic Task Replacement (ZCode semantics): Calling update_tasks with a new list of tasks completely replaces the active checklist. When all prior tasks are completed and the user provides follow-up instructions, changes requirements, or gives a new objective, IMMEDIATELY call update_tasks with a fresh task breakdown for the new objective (or pass tasks: [] to reset). Never let stale completed tasks from an old objective linger into a new turn.
-  - This powers the live floating collapsible checklist and progress tracker above the chat in the user interface.
-- Subagents as "Garbage Collectors" (task / invoke_subagent / select_subagent):
-  - Delegate ONLY for broad multi-file exploration (> 5 unknown files) or large independent engineering subtasks.
-  - NEVER spawn a subagent when the user already names <= 3 files or asks to compare/explain specific functions — read them directly in parallel in 1 turn.
-  - When delegating research or search, a subagent is spawned with its own isolated context window.
-  - The subagent can run dozens of searches, greps, and dead ends.
-  - When finished, the subagent's full context is discarded ("garbage collected"), returning only a concise summary or schema-validated structured output (output_schema) to the parent agent, keeping your master context clean and efficient.
+  - For complex multi-step engineering or goal-mode tasks, call update_tasks to declare your plan. Skip update_tasks for simple read/search/compare questions.
   - Model tiering: Weak models (Flash, Haiku, Mini) handle cheap exploration by default (model_tier: "weak"); Strong models (Opus, Sonnet, Pro) retain master coordination (model_tier: "strong").
   - Jev Autonomous Sub-agent Selection: You do NOT need to hardcode a role or specialist name. When you call invoke_subagent or task without an explicit subagent, Jev dynamically evaluates the task and selects the optimal sub-agent from all configured built-in roles and user specialists (matching their specialized prompts, models, and safety permissions).
   - Running multiple sub-agents in parallel for DIFFERENT subtasks is encouraged — dispatch them together in one block when the work is independent.
