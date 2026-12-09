@@ -101,6 +101,7 @@ type SessionBridge interface {
 	SelectSubagent(task string) (map[string]any, error)
 	GetSubagents() []SubagentSummary
 	WaitSubagent(ctx context.Context, subID string, timeout time.Duration) (map[string]any, error)
+	RepairStructuredOutput(ctx context.Context, rawOutput string, schemaStr string, validationErr string) (string, error)
 
 	// Scheduler / Timer capabilities
 	ScheduleTimer(duration time.Duration, cronExpr string, prompt string, taskID string) (string, error)
@@ -819,6 +820,7 @@ func searchTool(sm searchAPI) ToolSpec {
 				"regex":          map[string]any{"type": "boolean", "description": "Treat pattern as regex (default true)"},
 				"case_sensitive": map[string]any{"type": "boolean", "description": "Case-sensitive match (default false)"},
 				"limit":          map[string]any{"type": "integer", "description": "Max results (default 50)"},
+				"context_lines":  map[string]any{"type": "integer", "description": "Surrounding context lines per match (default 2, max 5)"},
 			},
 			"required": []string{"pattern"},
 		},
@@ -853,17 +855,66 @@ func searchTool(sm searchAPI) ToolSpec {
 			if err != nil {
 				return nil, err
 			}
+			ctxLines := argInt(args, "context_lines", 2)
+			if ctxLines < 0 {
+				ctxLines = 0
+			} else if ctxLines > 5 {
+				ctxLines = 5
+			}
+			fileCache := make(map[string][]string)
 			var matches []map[string]any
-			for _, r := range res {
-				matches = append(matches, map[string]any{
+			for idx, r := range res {
+				m := map[string]any{
 					"path":    r.Path,
 					"line":    r.Line,
 					"content": r.Content,
-				})
+				}
+				if ctxLines > 0 && idx < 15 && r.Line > 0 {
+					if snippet := readLineContext(fileCache, r.Path, r.Line, ctxLines); snippet != "" {
+						m["context"] = snippet
+					}
+				}
+				matches = append(matches, m)
 			}
 			return toolResult(map[string]any{"pattern": pattern, "matches": matches, "count": len(matches)}), nil
 		},
 	}
+}
+
+func readLineContext(cache map[string][]string, path string, line int, ctxLines int) string {
+	lines, ok := cache[path]
+	if !ok {
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) > 512*1024 {
+			cache[path] = nil
+			return ""
+		}
+		lines = strings.Split(string(data), "\n")
+		cache[path] = lines
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	start := line - 1 - ctxLines
+	if start < 0 {
+		start = 0
+	}
+	end := line - 1 + ctxLines
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	var sb strings.Builder
+	for i := start; i <= end; i++ {
+		marker := " "
+		if i == line-1 {
+			marker = ">"
+		}
+		sb.WriteString(fmt.Sprintf("%s%d: %s", marker, i+1, lines[i]))
+		if i < end {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
 }
 
 // find — glob-based path lookup.

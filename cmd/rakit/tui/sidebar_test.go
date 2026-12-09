@@ -35,3 +35,23 @@ func TestSidebarVisibilityAndToggle(t *testing.T) {
 		t.Fatal("sidebar should stay hidden when toggled off")
 	}
 }
+
+func TestSidebarAndPetVisibleOnWideTerminal(t *testing.T) {
+	m := New(nil, "s1")
+	m.ready = true
+	m.width = 160
+	m.height = 40
+	m.syncLayout()
+
+	if !m.sidebarVisible() {
+		t.Fatal("expected sidebarVisible() == true for 160x40")
+	}
+	barW := len([]rune(stripAnsi(m.renderStatusBar())))
+	if barW > m.mainWidth() {
+		t.Fatalf("statusBar width %d exceeds mainWidth %d", barW, m.mainWidth())
+	}
+	viewStr := stripAnsi(m.View().Content)
+	if !strings.Contains(viewStr, "COMPANION") {
+		t.Fatalf("expected COMPANION pet card in rendered View on wide terminal")
+	}
+}

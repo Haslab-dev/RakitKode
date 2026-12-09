@@ -27,6 +27,18 @@ func ValidateJSONSchema(value any, schema map[string]any) error {
 	if schema == nil {
 		return nil
 	}
+	if enumVals, ok := schema["enum"].([]any); ok && len(enumVals) > 0 {
+		matched := false
+		for _, ev := range enumVals {
+			if fmt.Sprint(ev) == fmt.Sprint(value) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("value %v is not one of allowed enum values", value)
+		}
+	}
 	if t, ok := schema["type"].(string); ok && t != "" {
 		if err := validateType(value, t); err != nil {
 			return err
@@ -60,6 +72,15 @@ func ValidateJSONSchema(value any, schema map[string]any) error {
 				}
 			}
 		}
+		if addProps, ok := schema["additionalProperties"].(bool); ok && !addProps {
+			if props, ok := schema["properties"].(map[string]any); ok {
+				for k := range v {
+					if _, allowed := props[k]; !allowed {
+						return fmt.Errorf("unexpected additional property %q", k)
+					}
+				}
+			}
+		}
 	case []any:
 		if items, ok := schema["items"].(map[string]any); ok {
 			for i, item := range v {
@@ -72,6 +93,8 @@ func ValidateJSONSchema(value any, schema map[string]any) error {
 	return nil
 }
 
+// validateType reports whether value matches the JSON Schema type name want.
+// Unknown type keywords are accepted rather than rejected.
 func validateType(value any, want string) error {
 	ok := false
 	switch want {
@@ -104,4 +127,78 @@ func validateType(value any, want string) error {
 		return fmt.Errorf("expected %s, got %T", want, value)
 	}
 	return nil
+}
+
+// ExtractJSON extracts a JSON object or array from raw model output, stripping
+// markdown code fences and surrounding prose when present.
+func ExtractJSON(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty output")
+	}
+	if json.Valid([]byte(trimmed)) {
+		return trimmed, nil
+	}
+
+	// Strip fenced code blocks anywhere in the text.
+	if start := strings.Index(trimmed, "```"); start >= 0 {
+		rest := trimmed[start+3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		}
+		if end := strings.Index(rest, "```"); end >= 0 {
+			candidate := strings.TrimSpace(rest[:end])
+			if json.Valid([]byte(candidate)) {
+				return candidate, nil
+			}
+		}
+	}
+
+	// Scan for the first balanced {...} or [...] block.
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch != '{' && ch != '[' {
+			continue
+		}
+		openCh := ch
+		closeCh := byte('}')
+		if openCh == '[' {
+			closeCh = ']'
+		}
+		depth := 0
+		inStr := false
+		escaped := false
+		for j := i; j < len(trimmed); j++ {
+			c := trimmed[j]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && inStr {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inStr = !inStr
+				continue
+			}
+			if inStr {
+				continue
+			}
+			if c == openCh {
+				depth++
+			} else if c == closeCh {
+				depth--
+				if depth == 0 {
+					candidate := strings.TrimSpace(trimmed[i : j+1])
+					if json.Valid([]byte(candidate)) {
+						return candidate, nil
+					}
+					break
+				}
+			}
+		}
+	}
+
+	return "", fmt.Errorf("output is not valid JSON")
 }

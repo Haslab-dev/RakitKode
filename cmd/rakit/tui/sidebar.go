@@ -130,8 +130,16 @@ func (m Model) renderSidebar() string {
 	lines = append(lines, sidebarSectionStyle.Render("SHORTCUTS"))
 	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("Tab"), sidebarLabelStyle.Render("reasoning")))
 	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("^O "), sidebarLabelStyle.Render("tool output")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("^Y "), sidebarLabelStyle.Render("copy reply")))
 	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("F2 "), sidebarLabelStyle.Render("hide panel")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("F3 "), sidebarLabelStyle.Render("drag-select")))
 	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render(" / "), sidebarLabelStyle.Render("commands")))
+
+	if petLines := m.renderPetCard(innerW); len(petLines) > 0 && m.height >= 26 {
+		lines = append(lines, rule)
+		lines = append(lines, sidebarSectionStyle.Render("COMPANION"))
+		lines = append(lines, petLines...)
+	}
 
 	targetH := m.height - 2
 	if targetH < 10 {

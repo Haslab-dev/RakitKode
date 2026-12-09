@@ -193,8 +193,6 @@ func (m *Manager) buildOrchestrationContext(sess *Session) string {
 	defs := m.ListAgentDefinitions()
 	var sb strings.Builder
 	sb.WriteString("<orchestration_protocol>\n")
-	// Rule-inferred lifecycle phase (see phase.go): lets the lead agent route
-	// and pace sub-agents by where the work actually is.
 	if phase := inferSessionPhase(sess); phase != "" {
 		sb.WriteString(fmt.Sprintf("phase: %s\n", phase))
 	}
@@ -202,7 +200,8 @@ func (m *Manager) buildOrchestrationContext(sess *Session) string {
 		cfg.MaxConcurrent, cfg.MaxDepth, cfg.AutoRoute, cfg.ParallelExploration))
 	sb.WriteString("Operate like Claude Code / Codex lead coordination:\n")
 	sb.WriteString("- Answer simple questions or trivial 1-file edits directly without delegation overhead.\n")
-	sb.WriteString("- For broad exploration, complex multi-file engineering, architecture design, or independent parallel subtasks: spawn specialized sub-agent personas via `task` (blocking) or `invoke_subagent` (background/parallel).\n")
+	sb.WriteString("- NEVER spawn a subagent when the user already names <= 3 specific files or symbols, or for simple comparisons/explanations. Call `read`/`read_multiple`/`search` directly in parallel in 1 turn.\n")
+	sb.WriteString("- For broad exploration (> 5 unknown files), complex multi-file engineering, or independent parallel subtasks: spawn specialized sub-agent personas via `task` (blocking) or `invoke_subagent` (background/parallel).\n")
 	sb.WriteString("- Pass explicit file paths, scope, and constraints in `context` or `custom_instructions` so sub-agents succeed in one shot.\n")
 	sb.WriteString("- Never spawn duplicate sub-agents for an already running identical subtask.\n")
 	sb.WriteString("</orchestration_protocol>\n\n<available_subagents>\n")

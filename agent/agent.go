@@ -151,7 +151,10 @@ type Session struct {
 	SessionAllow     []permission.Rule   `json:"permission_allow,omitempty"`
 	PendingTools     []ContentBlock      `json:"pending_tools,omitempty"`
 	PendingQuestions []tools.AskQuestion `json:"pending_questions,omitempty"`
-	Dialect          string              `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
+	Dialect               string               `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
+	PinnedTools           []llm.ToolDefinition `json:"-"` // sticky per-session tools for KV-cache prefix stability
+	PinnedTier            string               `json:"-"`
+	LastPrefixFingerprint string               `json:"-"`
 	// ContextTokens is the provider-reported prompt size of the last request
 	// (real context window usage; 0 until the first model call of a session).
 	ContextTokens int `json:"contextTokens,omitempty"`
@@ -2084,9 +2087,28 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	// is unreachable it blocks for its full client timeout, which otherwise
 	// sits entirely on the critical path before the first token.
 	var routedTools []llm.ToolDefinition
+	var routeDec *decisions.RouteDecision
 	jevRouted := false
 	routeDone := make(chan struct{})
 	probeStarted := false
+	var lastUserPrompt string
+	m.mu.RLock()
+	if sess := m.sessions[sessionID]; sess != nil {
+		for i := len(sess.Messages) - 1; i >= 0; i-- {
+			if sess.Messages[i].Role == "user" {
+				for _, b := range sess.Messages[i].Content {
+					if b.Type == "text" && b.Text != "" {
+						lastUserPrompt = b.Text
+						break
+					}
+				}
+				if lastUserPrompt != "" {
+					break
+				}
+			}
+		}
+	}
+	m.mu.RUnlock()
 	if m.jevRouter != nil {
 		m.mu.RLock()
 		sess := m.sessions[sessionID]
@@ -2130,9 +2152,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			go func() {
 				defer close(routeDone)
 				if m.decAdapter != nil {
-					routedTools, _ = m.decAdapter.Route(ctx, goal, allTools)
+					routedTools, routeDec = m.decAdapter.Route(ctx, goal, allTools)
 				} else {
-					routedTools, _ = m.jevRouter.Route(ctx, goal, allTools)
+					routedTools, routeDec = m.jevRouter.Route(ctx, goal, allTools)
 				}
 				m.mu.Lock()
 				m.routingGoals[sessionID] = goal
@@ -2162,10 +2184,42 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			brainCtx = buildBrainContext(br, currentSess)
 		}
 	}
-	// Phase tracking line: also once per turn, stable within the turn.
+	memCtx := ""
+	if m.memoryMgr != nil {
+		memCtx = m.memoryMgr.FormatPromptBudget(4000)
+	}
+	// Phase tracking line: rides in volatile tail so phase transitions never bust prefix cache.
 	phaseCtx := buildSessionPhaseContext(currentSess)
 
 	<-routeDone
+
+	routedCategory := ""
+	if routeDec != nil {
+		routedCategory = routeDec.Category
+	}
+	var panduDec decisions.FullDecision
+	if m.decAdapter != nil && lastUserPrompt != "" {
+		panduDec = m.decAdapter.PredictFullDecision(lastUserPrompt)
+	}
+	m.mu.RLock()
+	turnModel := ""
+	turnHasGoal := false
+	turnPlanMode := false
+	if currentSess != nil {
+		turnModel = currentSess.Model
+		turnHasGoal = currentSess.Goal != nil && currentSess.Goal.Status == "active"
+		turnPlanMode = currentSess.PermissionMode == string(permission.ModePlan)
+	}
+	m.mu.RUnlock()
+	if turnModel == "" && m.llmClient != nil {
+		turnModel = m.llmClient.GetActiveModel()
+	}
+	turnTier := ClassifyTaskTierWithDecision(lastUserPrompt, routedCategory, panduDec, turnHasGoal, turnPlanMode)
+	if turnTier == "fast" && os.Getenv("RAKIT_FAST_TIER") != "0" && m.GetOrchestrationConfig().AutoRoute {
+		if fast := m.resolveModelTier("fast", "routine", turnModel); fast != "" {
+			turnModel = fast
+		}
+	}
 
 	budgetSpent := 0
 	consecutiveToolFailures := 0
@@ -2179,7 +2233,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	verificationNudges := 0
 	editedSinceLastVerify := false
 	pendingVerificationNudge := false
+	readOnlyCallsInTurn := 0
 	streamTimeoutRetries := 0
+	contextOverflowRetries := 0
+	const maxContextOverflowRetries = 5
 	// Long-running turns must survive transient provider and network blips.
 	// Two attempts was too few for a task that runs for hours, so a single
 	// flaky window killed an otherwise healthy turn.
@@ -2297,19 +2354,14 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		dialect := sess.Dialect
 		sysContent += projectCtx
 		sysContent += skillsCtx
-		if orchCtx != "" {
+		if orchCtx != "" && turnTier != "fast" {
 			sysContent += "\n\n" + orchCtx
 		}
-		if m.memoryMgr != nil {
-			if memPrompt := m.memoryMgr.FormatPromptBudget(4000); memPrompt != "" {
-				sysContent += "\n\n" + memPrompt
-			}
+		if memCtx != "" {
+			sysContent += "\n\n" + memCtx
 		}
 		if brainCtx != "" {
 			sysContent += "\n\n" + brainCtx
-		}
-		if phaseCtx != "" {
-			sysContent += "\n\n" + phaseCtx
 		}
 		if m.pluginMgr != nil {
 			prompts := m.pluginMgr.ActiveSystemPrompts()
@@ -2322,6 +2374,18 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// Volatile runtime context rides in a trailing system-reminder message
 		// so it never invalidates the cached prefix.
 		var volatileParts []string
+		if phaseCtx != "" {
+			volatileParts = append(volatileParts, phaseCtx)
+		}
+		if isFinalSummaryStep {
+			volatileParts = append(volatileParts, maxStepsPrompt)
+		}
+		if !panduDec.ShouldDelegate && panduDec.Model != "" && turnTier == "fast" {
+			volatileParts = append(volatileParts, "Direct execution preferred: handle with parallel read/search, do not spawn a subagent.")
+		}
+		if readOnlyCallsInTurn >= 6 && !editedSinceLastVerify && !turnHasGoal {
+			volatileParts = append(volatileParts, "Context gathered (6+ reads). Stop exploring and synthesize your concise answer/design now (keep output focused and under ~1500 words).")
+		}
 		if folder != "" {
 			if gitBlock := buildGitStatusBlock(folder); gitBlock != "" {
 				volatileParts = append(volatileParts, gitBlock)
@@ -2392,10 +2456,6 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			}
 			volatileParts = append(volatileParts, strings.TrimRight(pb.String(), "\n"))
 		}
-		volatileContent := ""
-		if len(volatileParts) > 0 {
-			volatileContent = "<system-reminder>\n" + strings.Join(volatileParts, "\n\n") + "\n</system-reminder>"
-		}
 		messages := []llm.LLMMessage{
 			{Role: llm.RoleSystem, Content: sysContent},
 		}
@@ -2411,31 +2471,97 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 
 		// Fetch tool definitions (built-ins + MCP tools registered into the
-		// registry; filtered by Jev router if active; dialect mode will strip these and use in-band text calls).
+		// registry; sticky per-session to preserve KV-cache prefix across steps & turns).
 		var toolDefs []llm.ToolDefinition
 		if isFinalSummaryStep {
 			// Opencode graceful exhaustion: disable all tools and mandate text-only summary
 			toolDefs = nil
-			sysContent += "\n\n" + maxStepsPrompt
-		} else if jevRouted {
-			toolDefs = routedTools
-			toolDefs = FlattenToolDefinitions(toolDefs)
 		} else {
-			toolDefs = m.toolReg.Definitions()
-			toolDefs = FlattenToolDefinitions(toolDefs)
-		}
-
-		// Filter out tools that are blocked for this session's role/permissions
-		if sess != nil && len(toolDefs) > 0 {
-			var allowedDefs []llm.ToolDefinition
-			for _, td := range toolDefs {
-				if m.isToolAllowedForSession(sess, td.Function.Name) {
-					allowedDefs = append(allowedDefs, td)
+			m.mu.RLock()
+			var pinned []llm.ToolDefinition
+			if sess != nil && len(sess.PinnedTools) > 0 {
+				// Allow one-way escalation from fast -> reasoning (e.g. if user
+				// activates /goal or a complex task mid-session) so update_tasks/task
+				// become available without flipping back and forth.
+				if !(sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning")) {
+					pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
+					copy(pinned, sess.PinnedTools)
 				}
 			}
-			toolDefs = allowedDefs
+			m.mu.RUnlock()
+
+			if len(pinned) > 0 {
+				toolDefs = pinned
+				if jevRouted && len(routedTools) > 0 {
+					names := make([]string, 0, len(routedTools))
+					for _, rt := range routedTools {
+						names = append(names, rt.Function.Name)
+					}
+					volatileParts = append(volatileParts, "Focus tools for this turn: "+strings.Join(names, ", "))
+				}
+			} else {
+				if jevRouted {
+					toolDefs = FlattenToolDefinitions(routedTools)
+				} else {
+					toolDefs = FlattenToolDefinitions(m.toolReg.Definitions())
+				}
+				if sess != nil && len(toolDefs) > 0 {
+					var allowedDefs []llm.ToolDefinition
+					for _, td := range toolDefs {
+						if m.isToolAllowedForSession(sess, td.Function.Name) {
+							allowedDefs = append(allowedDefs, td)
+						}
+					}
+					toolDefs = allowedDefs
+				}
+				// Fast-tier schema pruning on turn 1 before pinning.
+				if turnTier == "fast" && len(toolDefs) > 8 {
+					lp := strings.ToLower(lastUserPrompt)
+					pruned := make([]llm.ToolDefinition, 0, len(toolDefs))
+					for _, td := range toolDefs {
+						name := td.Function.Name
+						isHeavyAux := strings.HasPrefix(name, "computer_") ||
+							strings.HasPrefix(name, "board") ||
+							name == "schedule" || name == "cancel_schedule" || name == "list_schedules" ||
+							name == "task" || name == "invoke_subagent" ||
+							name == "select_subagent" || name == "list_subagents" || name == "get_subagent_output" ||
+							name == "update_tasks" || name == "todo" || name == "ask"
+						if isHeavyAux && !strings.Contains(lp, strings.SplitN(name, "_", 2)[0]) {
+							continue
+						}
+						pruned = append(pruned, td)
+					}
+					if len(pruned) > 0 {
+						toolDefs = pruned
+					}
+				}
+				sort.Slice(toolDefs, func(i, j int) bool {
+					return toolDefs[i].Function.Name < toolDefs[j].Function.Name
+				})
+				if sess != nil && len(toolDefs) > 0 {
+					m.mu.Lock()
+					sess.PinnedTools = make([]llm.ToolDefinition, len(toolDefs))
+					copy(sess.PinnedTools, toolDefs)
+					sess.PinnedTier = turnTier
+					m.mu.Unlock()
+				}
+			}
 		}
-		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v)", sessionID, turnNum, len(toolDefs), jevRouted)
+		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v tier=%s)", sessionID, turnNum, len(toolDefs), jevRouted, turnTier)
+
+		volatileContent := ""
+		if len(volatileParts) > 0 {
+			volatileContent = "<system-reminder>\n" + strings.Join(volatileParts, "\n\n") + "\n</system-reminder>"
+		}
+		if sess != nil && !isFinalSummaryStep && dialect != "xml" {
+			fp := llm.PrefixFingerprint(messages[:1], toolDefs)
+			m.mu.Lock()
+			if sess.LastPrefixFingerprint != "" && sess.LastPrefixFingerprint != fp {
+				log.Printf("[cache:%s] CACHE PREFIX BUST: %s -> %s (turn %d)", sessionID, sess.LastPrefixFingerprint, fp, turnNum)
+			}
+			sess.LastPrefixFingerprint = fp
+			m.mu.Unlock()
+		}
 
 		var dialectScanner *xmlDialectScanner
 		// Apply any late system-prompt additions (e.g. the final-summary
@@ -2482,12 +2608,25 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		var toolCallOrder []int
 
 		llmCtx := llm.WithSessionID(stepCtx, sessionID)
+		if m.llmClient != nil && m.llmClient.IsDeepSeekOrGLM(turnModel) {
+			if turnTier == "fast" {
+				llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortOff)
+			} else if m.llmClient.ActiveReasoningEffort() == "" {
+				if turnPlanMode || turnHasGoal {
+					llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortMedium)
+				} else if os.Getenv("RAKIT_DEFAULT_REASONING_EFFORT") != "unset" {
+					// Cap default thinking on GLM & DeepSeek reasoning turns to "low"
+					// so they don't spend 3-5s/turn on unbounded <think> tokens.
+					llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortLow)
+				}
+			}
+		}
 		if m.llmClient == nil {
 			cleanupStep()
 			m.finishTurn(sessionID, "no llm client configured")
 			return
 		}
-		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, sess.Model, messages, toolDefs,
+		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, turnModel, messages, toolDefs,
 			func(deltaContent string, deltaReasoning string) {
 				m.mu.Lock()
 				if deltaReasoning != "" {
@@ -2616,7 +2755,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				drainAndAppendSteering()
 				continue
 			}
-			if isContextOverflowError(err) && transcriptWindowSize > 6 {
+			if isContextOverflowError(err) && transcriptWindowSize > 6 && contextOverflowRetries < maxContextOverflowRetries {
+				contextOverflowRetries++
 				next := transcriptWindowSize / 2
 				if transcriptWindowSize >= len(sess.Messages) || transcriptWindowSize > 400 {
 					// First overflow: cut in one large chunk rather than
@@ -2629,10 +2769,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				if next >= transcriptWindowSize {
 					next = transcriptWindowSize / 2
 				}
-				log.Printf("[agent:%s] Context overflow detected (%v); auto-compacting transcript window from %d to %d and retrying step",
-					sessionID, err, transcriptWindowSize, next)
+				log.Printf("[agent:%s] Context overflow detected (%v); auto-compacting transcript window from %d to %d and retrying step (%d/%d)",
+					sessionID, err, transcriptWindowSize, next, contextOverflowRetries, maxContextOverflowRetries)
 				transcriptWindowSize = next
-				iter-- // Retry the same step with smaller window
 				continue
 			}
 			var idleTimeoutErr *llm.ErrStreamIdleTimeout
@@ -2686,7 +2825,6 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					transcriptWindowSize = len(sess.Messages) * 3 / 4
 				}
 				time.Sleep(1 * time.Second)
-				iter-- // Retry the same step
 				continue
 			}
 			// A content-filter refusal is a provider policy decision: the request
@@ -2741,6 +2879,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 		// Finalize the assistant message from the accumulated stream.
 		m.mu.Lock()
+		if resp.Reasoning != "" && assistant.Thinking() == "" {
+			assistant.appendThinking(resp.Reasoning)
+		}
 		for _, idx := range toolCallOrder {
 			if tc, ok := toolCallBuf[idx]; ok {
 				assistant.addToolCall(tc)
@@ -2775,7 +2916,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			}
 			sess.CacheHitRate = rate
 		}
-		activeModel := sess.Model
+		activeModel := turnModel
+		if activeModel == "" {
+			activeModel = sess.Model
+		}
 		if activeModel == "" && m.llmClient != nil {
 			activeModel = m.llmClient.GetActiveModel()
 		}
@@ -2806,6 +2950,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			},
 			"model":    activeModel,
 			"provider": m.inferProvider(activeModel),
+			"tier":     turnTier,
 		}
 		m.mu.Unlock()
 		m.emitAgentEvent(events.AgentUsage, sessionID, usageData)
@@ -2844,6 +2989,13 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				m.emitMessageEnd(sessionID, assistant)
 				m.emitSessionUpdate(sessionID)
 			}
+		}
+
+		// Hard step-limit guard: on the final summary step, never execute tool
+		// calls (even if emitted in-band) so execution always stops at <= max_steps.
+		if isFinalSummaryStep {
+			m.finishTurn(sessionID, "Agent reached maximum reasoning steps and provided summary of accomplishments and remaining work.")
+			return
 		}
 
 		// Permission gate: evaluate every call individually. Denied calls get
@@ -2934,6 +3086,12 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 			spent, fatal, failures := m.executeScheduledBatch(stepCtx, sessionID, toolCalls, turnNum)
 			editedSinceLastVerify = trackVerificationState(toolCalls, failures, editedSinceLastVerify)
+			for _, tc := range toolCalls {
+				switch strings.ToLower(tc.Name) {
+				case "read", "read_file", "read_multiple", "search", "index", "find", "glob":
+					readOnlyCallsInTurn++
+				}
+			}
 			budgetSpent += spent
 			if failures > 0 {
 				consecutiveToolFailures += failures
@@ -3143,8 +3301,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	m.mu.RLock()
 	sessEnd := m.sessions[sessionID]
 	hasActiveGoal := sessEnd != nil && sessEnd.Goal != nil && sessEnd.Goal.Status == "active"
+	explicitMaxSteps := sessEnd != nil && sessEnd.MaxSteps > 0
 	m.mu.RUnlock()
-	if ctx.Err() == nil && hasActiveGoal {
+	if ctx.Err() == nil && hasActiveGoal && !explicitMaxSteps && maxSteps <= 0 {
 		m.handleGoalTurnEnd(ctx, sessionID)
 		return
 	}
@@ -3298,7 +3457,13 @@ func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string,
 
 	if sess != nil && !m.isToolAllowedForSession(sess, block.Name) {
 		m.emitToolStart(sessionID, block, currentTurn)
-		err := fmt.Errorf("tool %q is blocked for %s agents (this role is restricted by permissions: read_only=%v, allow_bash=%v)", block.Name, sess.RoleFilter, sess.ReadOnly, sess.AllowBash)
+		var err error
+		switch block.Name {
+		case "task", "invoke_subagent", "select_subagent", "get_subagent_output", "list_subagents":
+			err = fmt.Errorf("subagent delegation (%s) is disabled for this direct task — call read, read_multiple, index, or search directly in parallel instead", block.Name)
+		default:
+			err = fmt.Errorf("tool %q is blocked for %s agents (this role is restricted by permissions: read_only=%v, allow_bash=%v)", block.Name, sess.RoleFilter, sess.ReadOnly, sess.AllowBash)
+		}
 		contentStr := fmt.Sprintf("<tool_use_error>%v</tool_use_error>", err)
 		m.emitToolEnd(sessionID, block, contentStr, nil, true, currentTurn)
 		_ = m.appendToolResult(sessionID, block, contentStr, true)
@@ -3736,7 +3901,12 @@ func (m *Manager) autoTitleSession(sessionID string, firstMessage string) {
 	defer cancel()
 
 	prompt := "Give this coding task a very short title (max 6 words, no quotes, no punctuation at the end). Task: " + firstMessage
-	resp, err := m.llmClient.Chat(ctx, []llm.LLMMessage{
+	activeModel := ""
+	if m.llmClient != nil {
+		activeModel = m.llmClient.GetActiveModel()
+	}
+	fastModel := m.resolveModelTier("fast", "title", activeModel)
+	resp, err := m.llmClient.ChatWithModel(ctx, fastModel, []llm.LLMMessage{
 		{Role: llm.RoleSystem, Content: "You generate concise chat session titles, like ChatGPT. Reply with only the title, max 6 words."},
 		{Role: llm.RoleUser, Content: prompt},
 	}, nil)
@@ -4192,29 +4362,85 @@ func (b *sessionBridge) SelectSubagent(task string) (map[string]any, error) {
 	return res, nil
 }
 
-// resolveModelTier maps a model tier ('weak' / 'strong' / 'inherit' / ”) or explicit model name
+// ClassifyTaskTier routes routine tasks to the "fast" tier (offloading them from
+// reasoning models) while preserving "reasoning" for complex planning,
+// architecture, debugging, and multi-file engineering tasks.
+func ClassifyTaskTier(prompt string, category string, hasActiveGoal bool, isPlanMode bool) string {
+	return ClassifyTaskTierWithDecision(prompt, category, decisions.FullDecision{}, hasActiveGoal, isPlanMode)
+}
+
+// ClassifyTaskTierWithDecision combines Pandu-Micro's multi-head neural decision
+// (<40µs) with explicit guardrails to route routine tasks to the "fast" tier.
+func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.FullDecision, hasActiveGoal bool, isPlanMode bool) string {
+	if hasActiveGoal || isPlanMode || category == "planning" {
+		return "reasoning"
+	}
+	p := strings.ToLower(strings.TrimSpace(prompt))
+	if p == "" || len(p) > 450 {
+		return "reasoning"
+	}
+	reasoningKeywords := []string{
+		"architect", "refactor", "design ", "debug", "root cause",
+		"race condition", "security audit", "vulnerability", "migrate",
+		"optimize", "implement ", "build a ", "create a new ", "fix ",
+		"perbaiki", "arsitektur", "investigasi", "analisis mendalam",
+		"step by step", "deep dive",
+	}
+	for _, kw := range reasoningKeywords {
+		if strings.Contains(p, kw) {
+			return "reasoning"
+		}
+	}
+	for _, kw := range []string{"bandingkan", "compare", "jelaskan", "explain", "baca ", "read ", "cek "} {
+		if strings.Contains(p, kw) {
+			return "fast"
+		}
+	}
+	if dec.NeedsTools > 0 && dec.NeedsTools < 0.40 {
+		return "fast"
+	}
+	if (dec.ShouldDelegate && dec.DelegateConf >= 0.65) || strings.EqualFold(dec.Role, "planning") {
+		return "reasoning"
+	}
+	switch dec.Category {
+	case "read", "git", "explore", "none":
+		if !dec.ShouldDelegate {
+			return "fast"
+		}
+	}
+	return "fast"
+}
+
+// resolveModelTier maps a model tier ('weak' / 'fast' / 'strong' / 'inherit' / ”) or explicit model name
 // to a concrete model based on the parent session's provider or configuration.
-// Maki Garbage Collector pattern: Weak models (Flash, Haiku, Mini) handle cheap exploration;
-// Strong models (Opus, Sonnet, Pro) retain master coordination.
+// Maki Garbage Collector pattern: Weak/Fast models (Flash, Haiku, Mini, DeepSeek-Chat) handle routine work;
+// Strong models (Opus, Sonnet, Pro, Reasoner) retain master coordination.
 func (m *Manager) resolveModelTier(tier string, role string, parentModel string) string {
 	cleanTier := strings.ToLower(strings.TrimSpace(tier))
-	if cleanTier == "" {
-		if role == string(RoleResearch) || role == "search" || role == "explore" {
+	if cleanTier == "" || cleanTier == "auto" {
+		switch strings.ToLower(strings.TrimSpace(role)) {
+		case string(RoleResearch), string(RoleReviewer), string(RoleTesting),
+			"search", "explore", "title", "summary", "eval", "repair", "routine", "fast":
 			cleanTier = "weak"
-		} else {
+		default:
 			cleanTier = "inherit"
 		}
 	}
 
 	if parentModel == "" && m.llmClient != nil {
-		parentModel = m.llmClient.GetConfig().Model
+		parentModel = m.llmClient.GetActiveModel()
 	}
 	pmLower := strings.ToLower(parentModel)
 
 	switch cleanTier {
 	case "weak", "cheap", "fast", "exploration", "flash", "haiku", "mini":
-		if strings.Contains(pmLower, "flash") || strings.Contains(pmLower, "mini") || strings.Contains(pmLower, "haiku") || strings.Contains(pmLower, "lite") {
+		if llm.IsFastModel(parentModel) {
 			return parentModel
+		}
+		if m.llmClient != nil {
+			if fast := m.llmClient.FindFastModelFor(parentModel); fast != "" {
+				return fast
+			}
 		}
 		var candidate string
 		if strings.Contains(pmLower, "claude") || strings.Contains(pmLower, "anthropic") {
@@ -4224,9 +4450,14 @@ func (m *Manager) resolveModelTier(tier string, role string, parentModel string)
 		} else if strings.Contains(pmLower, "gpt") || strings.Contains(pmLower, "o1") || strings.Contains(pmLower, "o3") || strings.Contains(pmLower, "openai") {
 			candidate = "gpt-4o-mini"
 		} else if strings.Contains(pmLower, "deepseek") {
-			candidate = "deepseek-v4-1-flash"
+			candidate = "deepseek-chat"
+		} else if strings.Contains(pmLower, "glm") {
+			candidate = "glm-5.3-flash"
 		}
 		if candidate != "" && m.llmClient != nil && m.llmClient.FindProviderForModel(candidate) != "" {
+			return candidate
+		}
+		if candidate != "" && llm.IsReasoningModel(parentModel) {
 			return candidate
 		}
 		if parentModel != "" {
@@ -4413,6 +4644,18 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 	if subModel != "" {
 		subSess.Model = subModel
 	}
+	if subSess.MaxSteps == 0 {
+		subCap := envInt("RAKIT_SUBAGENT_MAX_STEPS", 0)
+		if subCap <= 0 {
+			switch roleFilter {
+			case RoleResearch, RoleReviewer, RoleTesting:
+				subCap = 12
+			default:
+				subCap = 25
+			}
+		}
+		subSess.MaxSteps = subCap
+	}
 	if customPrompt != "" {
 		subSess.CustomPrompt = customPrompt
 	}
@@ -4463,6 +4706,37 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 
 func (b *sessionBridge) WaitSubagent(ctx context.Context, subID string, timeout time.Duration) (map[string]any, error) {
 	return b.m.WaitSubagent(ctx, subID, timeout)
+}
+
+// RepairStructuredOutput performs a single fast-tier repair pass on invalid
+// structured output so it conforms to schemaStr.
+func (b *sessionBridge) RepairStructuredOutput(ctx context.Context, rawOutput string, schemaStr string, validationErr string) (string, error) {
+	if b.m == nil || b.m.llmClient == nil {
+		return "", fmt.Errorf("no LLM client available for structured output repair")
+	}
+	b.m.mu.RLock()
+	parentModel := ""
+	if sess, ok := b.m.sessions[b.sessionID]; ok {
+		parentModel = sess.Model
+	}
+	b.m.mu.RUnlock()
+	if parentModel == "" {
+		parentModel = b.m.llmClient.GetActiveModel()
+	}
+	fastModel := b.m.resolveModelTier("fast", "repair", parentModel)
+
+	repairCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	prompt := fmt.Sprintf("Validation error: %s\n\nTarget JSON Schema:\n%s\n\nInvalid output to repair:\n%s\n\nReturn ONLY valid JSON conforming strictly to the schema, with no markdown fences or commentary.", validationErr, schemaStr, rawOutput)
+	resp, err := b.m.llmClient.ChatWithModel(repairCtx, fastModel, []llm.LLMMessage{
+		{Role: llm.RoleSystem, Content: "You are a strict JSON repair assistant. Output ONLY valid JSON matching the given JSON Schema. Do not wrap in markdown fences or add explanations."},
+		{Role: llm.RoleUser, Content: prompt},
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
 }
 
 func (b *sessionBridge) GetSubagents() []tools.SubagentSummary {
@@ -5557,9 +5831,10 @@ func (m *Manager) messagesToLLM(msgs []AgentMessage) []llm.LLMMessage {
 				text = " "
 			}
 			out = append(out, llm.LLMMessage{
-				Role:      llm.RoleAssistant,
-				Content:   text,
-				ToolCalls: toolCalls,
+				Role:             llm.RoleAssistant,
+				Content:          text,
+				ReasoningContent: strings.TrimSpace(msg.Thinking()),
+				ToolCalls:        toolCalls,
 			})
 		case "tool":
 			for _, b := range msg.ToolResultBlocks() {
@@ -6052,6 +6327,23 @@ func (m *Manager) isToolAllowedForSession(sess *Session, toolName string) bool {
 	if sess == nil {
 		return true
 	}
+	// If fast-tier pruning already pinned a focused toolset without subagent
+	// delegation tools, block hallucinated calls to them from system prompt text.
+	if len(sess.PinnedTools) > 0 {
+		switch toolName {
+		case "task", "invoke_subagent", "select_subagent", "get_subagent_output", "list_subagents", "update_tasks", "todo", "ask":
+			found := false
+			for _, pt := range sess.PinnedTools {
+				if pt.Function.Name == toolName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
 	allowBash := sess.AllowBash
 	readOnly := sess.ReadOnly
 	role := sess.RoleFilter
@@ -6227,7 +6519,9 @@ Instruction precedence: this system prompt defines your identity and rules for t
 - When a task is ambiguous, ask a clarifying question instead of guessing.
 
 ## Direct Action & Anti-Looping (CRITICAL)
-- **Concise Thinking**: Keep internal reasoning brief and actionable (aim for under 30-50 lines). Never draft full code implementations, entire file contents, or exhaustive pixel/math coordinate proofs in your reasoning thoughts. Decide what to do and IMMEDIATELY call the appropriate tool (write, edit, bash).
+- **Concise Thinking**: Keep internal reasoning to 3-5 short decision sentences (never draft code, entire file contents, or exhaustive proofs in thinking blocks). Decide and IMMEDIATELY call the tool.
+- **Parallel Tool Calls**: Emit all independent read, search, grep, and list calls together in ONE turn instead of serial roundtrips. Prefer 'read_multiple' when reading >1 file or range.
+- **Targeted Edits & Scope Discipline**: Prefer 'edit' / 'edit_file' (small diff) over full-file 'write'. Modify ONLY what the user explicitly requested (e.g. if asked for exported functions, do not touch unexported helpers).
 - **Draft in Files, Not Thoughts**: Write code directly into files using write/edit. Do not mentally simulate 100+ lines of code inside thinking blocks.
 - **No Rabbit Holes**: Do not get sidetracked searching through dozens of skills, probing deep system asset font directories, or debating package stubs. If a user asks for motion graphics or video (e.g. using Remotion, Hyperframe, HTML5 canvas), build the composition directly in '~/.forge-ade/motion/motion.html' or workspace files using standard React/Remotion/Canvas code without endless pre-flight exploration.
 - **ForgeADE Studio Motion & Hyperframe**: In ForgeADE Studio, **Hyperframe** (and HyperFrames) is ForgeADE's native 60fps seekable canvas & frame architecture rendered live in '~/.forge-ade/motion/motion.html'. It is NOT an external npm package that needs downloading. When the user asks for motion graphics with Hyperframe and Remotion, write the composition directly into '~/.forge-ade/motion/motion.html' (HTML5 Canvas 1920x1080 60fps with spring physics) or workspace Remotion files.
@@ -6243,36 +6537,18 @@ Instruction precedence: this system prompt defines your identity and rules for t
   - multiedit: {"path": "existing/file.ext", "edits": [{"old_string": "...", "new_string": "..."}]} (atomic multi-patch in a single file)
   - bash: {"command": "..."}
   - python_eval: {"code": "..."}
-  - ask: {"questions": [{"id": "...", "question": "...", "options"?: ["..."]}]}
   - search: {"pattern": "...", "path"?: "..."}
   - web_fetch: {"url": "https://..."} (fast HTTP fetch & markdown extractor; preferred for web documentation)
   - web_search: {"query": "...", "limit"?: 5} (fast web search engine; returns titles, links, snippets)
   - find: {"path": "glob-pattern", "cwd"?: "..."}
   - git_status: {}
-  - update_tasks: {"tasks": [{"id": "1", "title": "...", "status": "pending|in_progress|completed", "active_form"?: "..."}]}
-  - invoke_subagent: {"task": "...", "subagent"?: "auto|<name>", "block"?: false, "timeout"?: 60}
-  - select_subagent: {"task": "..."}
-  - get_subagent_output: {"subagent_id": "...", "block"?: false, "timeout"?: 30}
-  - list_subagents: {}
   - background_shell: {"command": "...", "cwd"?: "..."}
-  - schedule: {"duration_seconds": 60, "prompt": "...", "task_id"?: "..."}
-  - cancel_schedule: {"schedule_id": "..."}
-  - list_schedules: {}
 - CRITICAL: On any tool_use_error, NEVER repeat the identical call. Inspect the error and adapt your arguments or approach.
 - Context Efficiency (MANDATORY):
   - Use the index tool FIRST on source files to inspect their structure and exact line ranges before reading with start_line/end_line. This dramatically saves context tokens and improves reasoning accuracy.
   - For multiple edits to a single file, ALWAYS prefer multiedit over multiple sequential edit calls.
 - Task Planning & Progress Tracking (update_tasks):
-  - For ANY multi-step task, feature implementation, refactoring, or multi-phase prompt: ALWAYS call update_tasks at the start to declare your plan as sequential tasks.
-  - Automatic Goal Decomposition: Whenever a goal or plan is set (or displayed under "Goal: ..."), you MUST immediately decompose it into sequential, atomic tasks by calling update_tasks as your first action before modifying code.
-  - Keep tasks updated as you work: mark tasks 'in_progress' with active_form (e.g. 'Writing StatusBadge.tsx...', 'Running npm test...'), and 'completed' once verified.
-  - Dynamic Task Replacement (ZCode semantics): Calling update_tasks with a new list of tasks completely replaces the active checklist. When all prior tasks are completed and the user provides follow-up instructions, changes requirements, or gives a new objective, IMMEDIATELY call update_tasks with a fresh task breakdown for the new objective (or pass tasks: [] to reset). Never let stale completed tasks from an old objective linger into a new turn.
-  - This powers the live floating collapsible checklist and progress tracker above the chat in the user interface.
-- Subagents as "Garbage Collectors" (task / invoke_subagent / select_subagent):
-  - Delegate research, search, codebase exploration, or subtasks using the task tool (or invoke_subagent).
-  - When delegating research or search, a subagent is spawned with its own isolated context window.
-  - The subagent can run dozens of searches, greps, and dead ends.
-  - When finished, the subagent's full context is discarded ("garbage collected"), returning only a concise summary or schema-validated structured output (output_schema) to the parent agent, keeping your master context clean and efficient.
+  - For complex multi-step engineering or goal-mode tasks, call update_tasks to declare your plan. Skip update_tasks for simple read/search/compare questions.
   - Model tiering: Weak models (Flash, Haiku, Mini) handle cheap exploration by default (model_tier: "weak"); Strong models (Opus, Sonnet, Pro) retain master coordination (model_tier: "strong").
   - Jev Autonomous Sub-agent Selection: You do NOT need to hardcode a role or specialist name. When you call invoke_subagent or task without an explicit subagent, Jev dynamically evaluates the task and selects the optimal sub-agent from all configured built-in roles and user specialists (matching their specialized prompts, models, and safety permissions).
   - Running multiple sub-agents in parallel for DIFFERENT subtasks is encouraged — dispatch them together in one block when the work is independent.

@@ -588,33 +588,9 @@ func executeSubagentTask(ctx context.Context, args map[string]any, defaultBlock 
 			res["next_step"] = fmt.Sprintf("This sub-agent is still working — keep polling get_subagent_output(subagent_id=%q, block=true, timeout=300) instead of re-spawning the same task. Different subtasks may still be dispatched to other sub-agents in parallel.", subID)
 		}
 
-		// If output_schema was provided and response is valid JSON, parse it into structured_output
+		// If output_schema was provided, validate against JSON Schema (with max 1x fast-tier repair).
 		if outputStr, ok := res["output"].(string); ok && outputSchemaStr != "" {
-			var parsedJSON any
-			cleanJSON := strings.TrimSpace(outputStr)
-			if strings.HasPrefix(cleanJSON, "```json") {
-				cleanJSON = strings.TrimPrefix(cleanJSON, "```json")
-				cleanJSON = strings.TrimSuffix(cleanJSON, "```")
-				cleanJSON = strings.TrimSpace(cleanJSON)
-			} else if strings.HasPrefix(cleanJSON, "```") {
-				cleanJSON = strings.TrimPrefix(cleanJSON, "```")
-				cleanJSON = strings.TrimSuffix(cleanJSON, "```")
-				cleanJSON = strings.TrimSpace(cleanJSON)
-			}
-			if err := json.Unmarshal([]byte(cleanJSON), &parsedJSON); err == nil {
-				res["structured_output"] = parsedJSON
-				if schema, serr := ParseJSONSchema(outputSchemaStr); serr == nil {
-					if verr := ValidateJSONSchema(parsedJSON, schema); verr != nil {
-						res["structured_output_valid"] = false
-						res["structured_output_error"] = verr.Error()
-					} else {
-						res["structured_output_valid"] = true
-					}
-				}
-			} else {
-				res["structured_output_valid"] = false
-				res["structured_output_error"] = "output is not valid JSON"
-			}
+			validateAndRepairStructuredOutput(ctx, bridge, res, outputStr, outputSchemaStr)
 		}
 
 		return toolResult(res), nil
@@ -630,6 +606,63 @@ func executeSubagentTask(ctx context.Context, args map[string]any, defaultBlock 
 		"context_garbage_collected": true,
 		"message":                   fmt.Sprintf("Sub-agent %q (%s) spawned in isolated context. Retrieve garbage-collected output with get_subagent_output.", assignedName, assignedRole),
 	}), nil
+}
+
+func parseAndValidateOutput(raw string, schema map[string]any) (any, string, error) {
+	cleanJSON, err := ExtractJSON(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(cleanJSON), &parsed); err != nil {
+		return nil, "", fmt.Errorf("output is not valid JSON: %w", err)
+	}
+	if schema != nil {
+		if err := ValidateJSONSchema(parsed, schema); err != nil {
+			return parsed, cleanJSON, err
+		}
+	}
+	return parsed, cleanJSON, nil
+}
+
+// validateAndRepairStructuredOutput validates subagent output against
+// outputSchemaStr, performing at most 1 fast-tier repair pass on failure.
+func validateAndRepairStructuredOutput(ctx context.Context, bridge SessionBridge, res map[string]any, outputStr string, outputSchemaStr string) {
+	schema, serr := ParseJSONSchema(outputSchemaStr)
+	if serr != nil {
+		schema = nil
+	}
+	parsed, _, err := parseAndValidateOutput(outputStr, schema)
+	if err == nil {
+		res["structured_output"] = parsed
+		res["structured_output_valid"] = true
+		return
+	}
+
+	// Attempt at most 1x repair in fast tier.
+	if bridge != nil {
+		repairedRaw, repairErr := bridge.RepairStructuredOutput(ctx, outputStr, outputSchemaStr, err.Error())
+		if repairErr == nil && strings.TrimSpace(repairedRaw) != "" {
+			repairedParsed, repairedClean, verr := parseAndValidateOutput(repairedRaw, schema)
+			res["structured_output_repaired"] = true
+			if verr == nil {
+				res["structured_output"] = repairedParsed
+				res["structured_output_valid"] = true
+				res["output"] = repairedClean
+				return
+			}
+			if repairedParsed != nil {
+				res["structured_output"] = repairedParsed
+			}
+			err = verr
+		}
+	}
+
+	if parsed != nil {
+		res["structured_output"] = parsed
+	}
+	res["structured_output_valid"] = false
+	res["structured_output_error"] = err.Error()
 }
 
 // selectSubagentTool asks Jev to recommend which sub-agent is best for a given task without spawning it yet.
