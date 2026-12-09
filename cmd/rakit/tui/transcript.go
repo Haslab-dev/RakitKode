@@ -409,7 +409,23 @@ func (m Model) activityLine() string {
 		effBadge = " · " + eff + " · " + think
 	}
 	if !m.busy {
-		return statusStyle.Render("● ready" + effBadge)
+		stats := ""
+		if m.lastTurnDuration > 0 {
+			d := m.lastTurnDuration
+			if d >= time.Second {
+				stats = " · ✓ " + d.Round(100*time.Millisecond).String()
+			} else {
+				stats = " · ✓ " + d.Round(time.Millisecond).String()
+			}
+			stats += fmt.Sprintf(" · %d tools", m.lastTurnTools)
+		}
+		miniPet := ""
+		if !m.sidebarVisible() {
+			if mp := m.renderMiniPet(); mp != "" {
+				miniPet = "  " + mp
+			}
+		}
+		return statusStyle.Render("● ready"+stats+effBadge) + miniPet
 	}
 	elapsed := ""
 	if !m.turnStart.IsZero() {
@@ -417,6 +433,10 @@ func (m Model) activityLine() string {
 		if d >= time.Second {
 			elapsed = " · " + d.Truncate(time.Second).String()
 		}
+	}
+	toolBadge := ""
+	if m.turnToolCount > 0 {
+		toolBadge = fmt.Sprintf(" · %d tools", m.turnToolCount)
 	}
 	phase := m.verb() + "…"
 	if rt := m.runningToolSummary(); rt != "" {
@@ -426,8 +446,14 @@ func (m Model) activityLine() string {
 	} else if m.cur.text >= 0 {
 		phase = "writing…"
 	}
-	return m.spinner.View() + statusStyle.Render(fmt.Sprintf(
-		" %s  esc to interrupt%s · ↓ %s%s", phase, elapsed, formatTokens(int64(m.tokensOut)), effBadge))
+	miniPet := ""
+	if !m.sidebarVisible() {
+		if mp := m.renderMiniPet(); mp != "" {
+			miniPet = "  " + mp
+		}
+	}
+	return m.spinner.View() + " " + m.renderProgressWave() + statusStyle.Render(fmt.Sprintf(
+		" %s  esc to interrupt%s%s · ↓ %s%s", phase, elapsed, toolBadge, formatTokens(int64(m.tokensOut)), effBadge)) + miniPet
 }
 
 func (m Model) runningToolSummary() string {
@@ -577,6 +603,9 @@ func (m *Model) renderToolBlock(i int) string {
 	}
 
 	dot := dotStyle.Render("⏺")
+	if t.state == toolRunning {
+		dot = m.animatedToolDot()
+	}
 	if t.state == toolRunning {
 		dot = m.spinner.View()
 	}
@@ -1218,12 +1247,16 @@ func (m Model) renderStatusBar() string {
 
 	modelPill := modelPillStyle.Render("⬡ " + m.modelLabel())
 
+	mw := m.mainWidth()
+	if mw <= 0 {
+		mw = m.width
+	}
 	right := fmt.Sprintf("↑ %s  ↓ %s", formatTokens(int64(m.tokensIn)), formatTokens(int64(m.tokensOut)))
 	if m.contextTokens > 0 {
 		window := llm.ContextWindowFor(m.modelName)
 		if window > 0 {
 			cBar := renderContextBar(m.contextTokens, window)
-			if cBar != "" && m.width >= 100 {
+			if cBar != "" && mw >= 100 {
 				right += fmt.Sprintf("  ctx %s (%s/%s)", cBar, formatTokens(int64(m.contextTokens)), formatTokens(int64(window)))
 			} else {
 				pct := float64(m.contextTokens) / float64(window) * 100
@@ -1265,15 +1298,20 @@ func (m Model) renderStatusBar() string {
 		left = statusStyle.Render(scroll+" pgup/wheel scroll · ") + left
 	}
 
+	selectHint := "F3 select"
+	if m.mouseSelectMode {
+		selectHint = "F3 scroll (SELECT ON)"
+	}
 	used := len([]rune(stripAnsi(left))) + len([]rune(stripAnsi(right)))
 	hints := []string{
-		"shift+tab mode · /help commands · esc cancel",
+		"shift+tab mode · " + selectHint + " · ^Y copy · /help",
+		"shift+tab mode · " + selectHint + " · /help",
 		"/help commands · /new fresh",
 		"? help",
 		"",
 	}
 	for _, candidate := range hints {
-		if len([]rune(candidate))+used+3 <= m.width {
+		if len([]rune(candidate))+used+3 <= mw {
 			if candidate != "" {
 				left += "  " + statusStyle.Render(candidate)
 			}
@@ -1281,7 +1319,7 @@ func (m Model) renderStatusBar() string {
 		}
 	}
 
-	gap := m.width - len([]rune(stripAnsi(left))) - len([]rune(stripAnsi(right)))
+	gap := mw - len([]rune(stripAnsi(left))) - len([]rune(stripAnsi(right)))
 	if gap < 1 {
 		gap = 1
 	}

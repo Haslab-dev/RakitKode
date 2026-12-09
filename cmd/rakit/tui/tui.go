@@ -141,7 +141,22 @@ type Model struct {
 	tick int
 
 	// turnStart clocks the running turn for the elapsed activity line.
-	turnStart time.Time
+	turnStart        time.Time
+	turnToolCount    int
+	lastTurnDuration time.Duration
+	lastTurnTools    int
+	lastTurnAt       time.Time
+
+	// Companion pet state (toggled/switched via /pet).
+	petSpecies string
+	petHidden  bool
+
+	// Input UX: collapsed multi-line pastes, dragged-and-dropped image/file
+	// attachments, and native terminal mouse-select toggle (F3).
+	pastedChunks    map[string]string
+	pastedSeq       int
+	attachedImages  []string
+	mouseSelectMode bool
 
 	// stuckBottom tracks whether the transcript should follow new output:
 	// true until the user scrolls up, restored by scrolling back down.
@@ -165,13 +180,16 @@ func New(e *engine.Engine, sessionID string) Model {
 	ta.Placeholder = "Ask anything…  (/ commands · shift+enter newline)"
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
-	ta.SetVirtualCursor(false)
+	ta.SetVirtualCursor(true)
 	ta.DynamicHeight = true
 	ta.MinHeight = 1
-	ta.MaxHeight = 8
+	ta.MaxHeight = 5
 	styles := textarea.DefaultStyles(true)
 	styles.Focused.Prompt = userStyle
 	styles.Blurred.Prompt = userStyle
+	styles.Cursor.Color = colorFocus
+	styles.Cursor.Shape = tea.CursorBlock
+	styles.Cursor.Blink = true
 	ta.SetStyles(styles)
 	ta.Focus()
 
@@ -329,6 +347,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.skillsWiz.errMsg = ""
 			return m, nil
 		}
+		m.handleInputPaste(msg.Content)
+		return m, nil
 
 	case providerModelsFetchedMsg:
 		m.providerWiz.fetching = false
@@ -690,6 +710,29 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		m.invalidateRendered()
 		m.syncLayout()
 		return true, nil
+	case "f3":
+		m.mouseSelectMode = !m.mouseSelectMode
+		if m.mouseSelectMode {
+			m.status = "select mode ON (drag to copy · F3 scroll)"
+		} else {
+			m.status = "ready"
+		}
+		return true, nil
+	case "ctrl+y":
+		if err := copyToClipboard(m.lastAssistantText()); err != nil {
+			m.status = "copy: " + err.Error()
+		} else {
+			m.status = "✓ copied last response"
+		}
+		return true, nil
+	case "ctrl+x":
+		if len(m.attachedImages) > 0 {
+			m.attachedImages = nil
+			m.syncLayout()
+			m.status = "cleared attachments"
+			return true, nil
+		}
+		return false, nil
 	case "ctrl+up":
 		m.moveBlockCursor(-1)
 		return true, nil
@@ -876,14 +919,27 @@ func (m *Model) submit() tea.Cmd {
 		m.status = "turn running — ctrl+c interrupts"
 		return nil
 	}
+	expandedValue := m.expandPastedTokens(value)
+	mentions := m.mentionsInDraft(expandedValue)
+	for _, img := range m.attachedImages {
+		mentions = append(mentions, img)
+	}
+	displayValue := value
+	if len(m.attachedImages) > 0 {
+		displayValue += " " + m.renderAttachmentBar()
+	}
 	m.textarea.Reset()
 	m.textarea.Focus()
+	m.pastedChunks = nil
+	m.pastedSeq = 0
+	m.attachedImages = nil
 	m.menuOpen = false
-	m.recordHistory(value)
-	m.appendBlock(userStyle.Render("❯ ") + value)
+	m.recordHistory(displayValue)
+	m.appendBlock(userStyle.Render("❯ ") + displayValue)
 	m.busy = true
 	m.cancelRequested = false
 	m.turnStart = time.Now()
+	m.turnToolCount = 0
 	m.status = statusWorking
 	if m.mgr == nil {
 		m.busy = false
@@ -891,7 +947,7 @@ func (m *Model) submit() tea.Cmd {
 		m.appendBlock(errorStyle.Render("error: no engine attached"))
 		return nil
 	}
-	if err := m.mgr.SendMessage(context.Background(), m.sessionID, value, m.mentionsInDraft(value)); err != nil {
+	if err := m.mgr.SendMessage(context.Background(), m.sessionID, expandedValue, mentions); err != nil {
 		m.busy = false
 		m.status = "ready"
 		m.appendBlock(errorStyle.Render("error: " + err.Error()))
@@ -1017,6 +1073,7 @@ func (m *Model) handleBusEvent(ev events.Event) {
 		args, _ := ev.Data["args"].(map[string]any)
 		m.closeStream()
 		m.setToolRunning(id, name, args)
+		m.turnToolCount++
 	case events.AgentToolEnd:
 		id, _ := ev.Data["tool_call_id"].(string)
 		name, _ := ev.Data["name"].(string)
@@ -1031,11 +1088,19 @@ func (m *Model) handleBusEvent(ev events.Event) {
 	case events.AgentTurnStart:
 		m.closeStream()
 		m.busy = true
-		m.turnStart = time.Now()
+		if m.turnStart.IsZero() {
+			m.turnStart = time.Now()
+			m.turnToolCount = 0
+		}
 		m.status = statusWorking
 	case events.AgentTurnEnd:
 		m.closeStream()
 		m.busy = false
+		if !m.turnStart.IsZero() {
+			m.lastTurnDuration = time.Since(m.turnStart)
+			m.lastTurnTools = m.turnToolCount
+			m.lastTurnAt = time.Now()
+		}
 		m.turnStart = time.Time{}
 		if len(m.transcript) > 0 && m.transcript[len(m.transcript)-1].content != "" {
 			m.appendBlock("")
@@ -1241,7 +1306,9 @@ func (m Model) inputBorderStyle() lipgloss.Style {
 	case m.cancelRequested:
 		return borderCancelStyle
 	case m.busy:
-		return borderBusyStyle
+		pulseColors := []string{"#A78BFA", "#818CF8", "#38BDF8", "#5EEAD4", "#38BDF8", "#818CF8"}
+		c := pulseColors[(m.tick/3)%len(pulseColors)]
+		return borderBusyStyle.BorderForeground(lipgloss.Color(c))
 	default:
 		return borderFocusStyle
 	}
@@ -1329,6 +1396,9 @@ func (m Model) View() tea.View {
 	}
 
 	input := m.textarea.View()
+	if bar := m.renderAttachmentBar(); bar != "" {
+		input = lipgloss.JoinVertical(lipgloss.Left, bar, input)
+	}
 	if pw := m.renderProviderWizard(); pw != "" {
 		input = lipgloss.JoinVertical(lipgloss.Left, pw, input)
 	} else if mw := m.renderMCPWizard(); mw != "" {
@@ -1359,11 +1429,18 @@ func (m Model) View() tea.View {
 	)
 	content := mainCol
 	if m.sidebarVisible() {
+		if mw := m.mainWidth(); mw > 0 {
+			mainCol = lipgloss.NewStyle().MaxWidth(mw).Render(mainCol)
+		}
 		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, " ", m.renderSidebar())
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	if m.mouseSelectMode {
+		v.MouseMode = tea.MouseModeNone
+	} else {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	v.WindowTitle = "rakit"
 	return v
 }

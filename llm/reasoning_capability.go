@@ -278,6 +278,36 @@ func (c *LLMClient) ActiveReasoningEffort() string {
 	return c.reasoningEffort
 }
 
+// IsDeepSeekOrGLM reports whether the given model (or active client profile)
+// belongs to the DeepSeek or GLM family.
+func (c *LLMClient) IsDeepSeekOrGLM(model string) bool {
+	fam := modelFamily(model)
+	if fam == "deepseek" || fam == "glm" {
+		return true
+	}
+	if c == nil {
+		return false
+	}
+	pid := c.FindProviderForModel(model)
+	if pid == "" {
+		c.mu.RLock()
+		pid = c.providerID
+		baseURL := c.baseURL
+		c.mu.RUnlock()
+		pfam := providerFamily(pid, baseURL, model)
+		return pfam == "deepseek" || pfam == "glm"
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, p := range c.profiles {
+		if p.ID == pid {
+			pfam := providerFamily(p.ID, p.BaseURL, model)
+			return pfam == "deepseek" || pfam == "glm"
+		}
+	}
+	return false
+}
+
 // IsFastModel reports whether model is a fast/non-reasoning tier model.
 func IsFastModel(model string) bool {
 	m := stripVendorAndTag(model)
@@ -316,7 +346,7 @@ func IsReasoningModel(model string) bool {
 	if strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "gpt-5") {
 		return true
 	}
-	if strings.Contains(m, "pro") && (strings.HasPrefix(m, "deepseek") || strings.HasPrefix(m, "gemini")) {
+	if strings.Contains(m, "pro") && (strings.HasPrefix(m, "deepseek") || strings.HasPrefix(m, "gemini") || strings.HasPrefix(m, "inadigital")) {
 		return true
 	}
 	if strings.HasPrefix(m, "claude-") && (strings.Contains(m, "opus") || strings.Contains(m, "sonnet")) {
@@ -326,8 +356,8 @@ func IsReasoningModel(model string) bool {
 }
 
 var familyFastCandidates = map[string][]string{
-	"deepseek":  {"deepseek-chat", "deepseek-v4-1-flash"},
-	"glm":       {"glm-5.3-flash", "glm-4.5-flash", "glm-4.5-air", "glm-4-flash", "glm-4.6"},
+	"deepseek":  {"deepseek-chat", "inadigital-flash", "deepseek-v4-1-flash"},
+	"glm":       {"glm-4.5-flash", "glm-4.5-air", "glm-4-flash", "glm-5.3-flash"},
 	"anthropic": {"claude-3-5-haiku-20241022", "claude-haiku-4-5"},
 	"gemini":    {"gemini-2.5-flash", "gemini-3-flash"},
 	"openai":    {"gpt-4o-mini", "gpt-4.1-mini"},
@@ -354,30 +384,39 @@ func (c *LLMClient) FindFastModelFor(parentModel string) string {
 				return cand
 			}
 		}
-		// Check any fast model already listed in the same-family/matching profile.
+		// Check any non-forced-thinking fast model already listed in the same-family profile first.
 		c.mu.RLock()
+		var forcedFallback string
 		for _, p := range c.profiles {
 			if !p.Enabled {
 				continue
 			}
-			for _, m := range p.SelectedModels {
+			for _, m := range append(append([]string(nil), p.SelectedModels...), p.AvailableModels...) {
 				if modelFamily(m) == fam && IsFastModel(m) {
-					c.mu.RUnlock()
-					return m
-				}
-			}
-			for _, m := range p.AvailableModels {
-				if modelFamily(m) == fam && IsFastModel(m) {
-					c.mu.RUnlock()
-					return m
+					if !glmForcedThinking(m) {
+						c.mu.RUnlock()
+						return m
+					}
+					if forcedFallback == "" {
+						forcedFallback = m
+					}
 				}
 			}
 		}
 		c.mu.RUnlock()
+		if forcedFallback != "" {
+			return forcedFallback
+		}
 	}
 
 	if len(candidates) > 0 && IsReasoningModel(parentModel) {
-		if fam == "glm" && !glmForcedThinking(parentModel) {
+		if strings.HasPrefix(stripVendorAndTag(parentModel), "inadigital-") {
+			return "inadigital-flash"
+		}
+		if fam == "glm" {
+			if glmForcedThinking(parentModel) {
+				return "glm-5.3-flash"
+			}
 			return "glm-4.5-flash"
 		}
 		return candidates[0]

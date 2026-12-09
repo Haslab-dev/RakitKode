@@ -93,6 +93,8 @@ func ValidateJSONSchema(value any, schema map[string]any) error {
 	return nil
 }
 
+// validateType reports whether value matches the JSON Schema type name want.
+// Unknown type keywords are accepted rather than rejected.
 func validateType(value any, want string) error {
 	ok := false
 	switch want {

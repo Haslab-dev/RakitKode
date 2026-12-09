@@ -53,8 +53,28 @@ func StreamIdleTimeout() time.Duration {
 type contextKey string
 
 const (
-	sessionIDContextKey contextKey = "session_id"
+	sessionIDContextKey       contextKey = "session_id"
+	reasoningEffortContextKey contextKey = "reasoning_effort_override"
 )
+
+// WithReasoningEffortOverride returns a copy of ctx with a per-request reasoning effort override.
+func WithReasoningEffortOverride(ctx context.Context, effort string) context.Context {
+	if strings.TrimSpace(effort) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reasoningEffortContextKey, effort)
+}
+
+// ReasoningEffortOverrideFrom extracts the per-request reasoning effort override from ctx.
+func ReasoningEffortOverrideFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(reasoningEffortContextKey).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // WithSessionID returns a copy of parent ctx with the agent session ID attached.
 func WithSessionID(ctx context.Context, sessionID string) context.Context {
@@ -871,6 +891,16 @@ func normalizeReasoningEffort(effort string) string {
 // provider's native request fields instead of a one-size-fits-all
 // `reasoning_effort`, which most compatible gateways silently ignore.
 func providerFamily(providerID, baseURL, model string) string {
+	// Explicit multi-vendor aliases always route to their underlying dialect
+	// regardless of which gateway or profile name serves them.
+	mNorm := stripVendorAndTag(model)
+	switch {
+	case strings.HasPrefix(mNorm, "inadigital-flash"):
+		return "deepseek"
+	case strings.HasPrefix(mNorm, "inadigital-pro"):
+		return "qwen"
+	}
+
 	host := strings.ToLower(baseURL)
 	pid := strings.ToLower(providerID)
 	fam := "openai"
@@ -927,9 +957,9 @@ func modelFamily(model string) string {
 	switch {
 	case strings.HasPrefix(m, "glm-"):
 		return "glm"
-	case strings.HasPrefix(m, "deepseek-"):
+	case strings.HasPrefix(m, "deepseek-") || strings.HasPrefix(m, "inadigital-flash"):
 		return "deepseek"
-	case strings.HasPrefix(m, "qwen"):
+	case strings.HasPrefix(m, "qwen") || strings.HasPrefix(m, "inadigital-pro"):
 		return "qwen"
 	case strings.HasPrefix(m, "claude-"):
 		return "anthropic"
@@ -1789,6 +1819,9 @@ func (c *LLMClient) ChatWithProviderStream(
 	var baseURL, apiKey string
 	model := targetModel
 	reasoningEffort := c.reasoningEffort
+	if ov := ReasoningEffortOverrideFrom(ctx); ov != "" {
+		reasoningEffort = ov
+	}
 
 	for _, p := range c.profiles {
 		if p.ID == targetProviderID {

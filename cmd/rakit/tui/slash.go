@@ -28,6 +28,11 @@ type command struct {
 // slashCommands is the registry shown by the "/" menu.
 var slashCommands = []command{
 	{
+		name:        "/attach",
+		description: "attach an image or file: /attach <path>",
+		action:      actionAttach,
+	},
+	{
 		name:        "/clear",
 		description: "clear the screen (history is kept)",
 		action:      actionClear,
@@ -36,6 +41,11 @@ var slashCommands = []command{
 		name:        "/compact",
 		description: "summarize this session's history to free context",
 		action:      actionCompact,
+	},
+	{
+		name:        "/copy",
+		description: "copy the last assistant response to clipboard",
+		action:      actionCopy,
 	},
 	{
 		name:        "/context",
@@ -90,6 +100,11 @@ var slashCommands = []command{
 		action:      actionNew,
 	},
 	{
+		name:        "/pet",
+		description: "companion pet: /pet cat|fox|bot|on|off",
+		action:      actionPet,
+	},
+	{
 		name:        "/plugins",
 		description: "list plugins; /plugins install <marketplace> <id> | uninstall <id>",
 		action:      actionPlugins,
@@ -113,6 +128,11 @@ var slashCommands = []command{
 		name:        "/resume-turn",
 		description: "resume the interrupted turn in this session",
 		action:      actionResumeTurn,
+	},
+	{
+		name:        "/select",
+		description: "toggle native terminal mouse drag-to-select & copy (F3)",
+		action:      actionSelectMode,
 	},
 	{
 		name:        "/undo",
@@ -1329,6 +1349,71 @@ func actionEffort(m *Model) ([]string, tea.Cmd) {
 	}
 	m.effortSet = value
 	return []string{toolDotOKStyle.Render("✓ reasoning effort → " + value)}, nil
+}
+
+// actionPet toggles or switches the animated TUI companion pet.
+func actionPet(m *Model) ([]string, tea.Cmd) {
+	args := m.slashArgs()
+	if len(args) == 0 {
+		m.petHidden = !m.petHidden
+		if m.petHidden {
+			return []string{statusStyle.Render("companion pet hidden (/pet on to restore)")}, nil
+		}
+		return []string{toolDotOKStyle.Render("✓ companion pet active (" + m.petSpeciesName() + ") " + m.renderMiniPet())}, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "on", "show":
+		m.petHidden = false
+		return []string{toolDotOKStyle.Render("✓ companion pet active (" + m.petSpeciesName() + ") " + m.renderMiniPet())}, nil
+	case "off", "hide":
+		m.petHidden = true
+		return []string{statusStyle.Render("companion pet hidden")}, nil
+	case "cat", "fox", "bot":
+		m.petHidden = false
+		m.petSpecies = strings.ToLower(strings.TrimSpace(args[0]))
+		return []string{toolDotOKStyle.Render("✓ companion switched to " + m.petSpecies + " " + m.renderMiniPet())}, nil
+	default:
+		return []string{errorStyle.Render("unknown pet option " + args[0] + " — use cat|fox|bot|on|off")}, nil
+	}
+}
+
+func actionCopy(m *Model) ([]string, tea.Cmd) {
+	if err := copyToClipboard(m.lastAssistantText()); err != nil {
+		return []string{errorStyle.Render("copy failed: " + err.Error())}, nil
+	}
+	return []string{toolDotOKStyle.Render("✓ copied last response to clipboard")}, nil
+}
+
+func actionSelectMode(m *Model) ([]string, tea.Cmd) {
+	m.mouseSelectMode = !m.mouseSelectMode
+	if m.mouseSelectMode {
+		m.status = "select mode ON (drag to copy · F3 scroll)"
+		return []string{toolDotOKStyle.Render("✓ terminal drag-select ON (drag text & Cmd+C to copy; press F3 or /select to restore wheel scroll)")}, nil
+	}
+	m.status = "ready"
+	return []string{statusStyle.Render("✓ mouse wheel scroll restored")}, nil
+}
+
+func actionAttach(m *Model) ([]string, tea.Cmd) {
+	args := m.slashArgs()
+	if len(args) == 0 {
+		return []string{errorStyle.Render("usage: /attach <image-or-file-path> (or drag & drop directly into the input)")}, nil
+	}
+	raw := strings.Join(args, " ")
+	imgs, files := extractDroppedPaths(raw)
+	if len(imgs) == 0 && len(files) == 0 {
+		return []string{errorStyle.Render("file not found: " + raw)}, nil
+	}
+	for _, img := range imgs {
+		m.addImageAttachment(img)
+	}
+	if len(files) > 0 {
+		for _, f := range files {
+			m.textarea.InsertString("@" + f + " ")
+		}
+	}
+	m.syncLayout()
+	return []string{toolDotOKStyle.Render(fmt.Sprintf("✓ attached %d image(s), %d file(s)", len(imgs), len(files)))}, nil
 }
 
 // actionNew starts a brand new conversation session, resetting the transcript

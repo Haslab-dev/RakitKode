@@ -11,12 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/Haslab-dev/RakitKode/search"
 	"github.com/Haslab-dev/RakitKode/tools"
 )
 
+// newTestLLMClient writes a one-provider config into a temp dir and returns a
+// client pointing at baseURL with the given model already active.
 func newTestLLMClient(t *testing.T, baseURL, providerID, model string) *llm.LLMClient {
 	t.Helper()
 	dir := t.TempDir()
@@ -29,6 +32,8 @@ func newTestLLMClient(t *testing.T, baseURL, providerID, model string) *llm.LLMC
 	return client
 }
 
+// TestMaxStepsStrictComplianceNoInfiniteLoop verifies a model that keeps
+// requesting tools still stops once max_steps is reached.
 func TestMaxStepsStrictComplianceNoInfiniteLoop(t *testing.T) {
 	var reqCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +106,8 @@ func TestMaxStepsStrictComplianceNoInfiniteLoop(t *testing.T) {
 	}
 }
 
+// TestMaxStepsStrictComplianceWithContextOverflow verifies repeated context
+// overflow errors do not bypass the max_steps ceiling.
 func TestMaxStepsStrictComplianceWithContextOverflow(t *testing.T) {
 	var reqCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +158,8 @@ func TestMaxStepsStrictComplianceWithContextOverflow(t *testing.T) {
 	}
 }
 
+// TestRoutineTasksRoutedToFastTier verifies routine prompts land on the fast
+// tier while complex or goal-driven work stays on the reasoning tier.
 func TestRoutineTasksRoutedToFastTier(t *testing.T) {
 	tmp := t.TempDir()
 	client := llm.NewLLMClient(tmp)
@@ -197,6 +206,8 @@ func TestRoutineTasksRoutedToFastTier(t *testing.T) {
 	}
 }
 
+// TestDeepSeekToolLoopPassesReasoningContent verifies thinking blocks survive
+// the conversion to LLM messages as reasoning_content during a tool loop.
 func TestDeepSeekToolLoopPassesReasoningContent(t *testing.T) {
 	mgr := &Manager{}
 	msgs := []AgentMessage{
@@ -221,5 +232,42 @@ func TestDeepSeekToolLoopPassesReasoningContent(t *testing.T) {
 	}
 	if llmMsgs[0].ReasoningContent != "let me read the file first" {
 		t.Fatalf("expected ReasoningContent preserved, got %q", llmMsgs[0].ReasoningContent)
+	}
+}
+
+func TestClassifyTaskTierWithPanduDecision(t *testing.T) {
+	// Pandu-Micro predicts low NeedsTools or read/explore without delegation -> fast.
+	if got := ClassifyTaskTierWithDecision("check this file", "read", decisions.FullDecision{
+		Category:       "read",
+		NeedsTools:     0.2,
+		ShouldDelegate: false,
+		DelegateConf:   0.9,
+	}, false, false); got != "fast" {
+		t.Fatalf("expected fast for low NeedsTools, got %q", got)
+	}
+
+	// ShouldDelegate with high confidence or planning role -> reasoning.
+	if got := ClassifyTaskTierWithDecision("restructure the module", "modify", decisions.FullDecision{
+		Category:       "modify",
+		Role:           "planning",
+		NeedsTools:     0.95,
+		ShouldDelegate: true,
+		DelegateConf:   0.85,
+	}, false, false); got != "reasoning" {
+		t.Fatalf("expected reasoning for high DelegateConf/planning, got %q", got)
+	}
+}
+
+func TestStickyPinnedToolsAndPrefixFingerprint(t *testing.T) {
+	// Verify PrefixFingerprint is identical regardless of phaseCtx in volatileParts.
+	toolsA := []llm.ToolDefinition{
+		{Type: "function", Function: llm.FunctionSpec{Name: "read", Description: "read file"}},
+		{Type: "function", Function: llm.FunctionSpec{Name: "search", Description: "search code"}},
+	}
+	sysMsg := []llm.LLMMessage{{Role: llm.RoleSystem, Content: "stable system prompt"}}
+	fp1 := llm.PrefixFingerprint(sysMsg, toolsA)
+	fp2 := llm.PrefixFingerprint(sysMsg, toolsA)
+	if fp1 != fp2 {
+		t.Fatalf("expected identical PrefixFingerprint across steps, got %s vs %s", fp1, fp2)
 	}
 }

@@ -344,6 +344,18 @@ func (a *DecisionsFileAdapter) SuggestReflection(toolName string, args map[strin
 	return local.SuggestReflection(toolName, args, output)
 }
 
+// PredictFullDecision runs the embedded Pandu-Micro neural model (<40µs) to
+// predict category, tool need, role, safety risk, and delegation probability.
+func (a *DecisionsFileAdapter) PredictFullDecision(prompt string) FullDecision {
+	a.mu.RLock()
+	local := a.localEngine
+	a.mu.RUnlock()
+	if local == nil || local.NeuralEngine() == nil {
+		return FullDecision{}
+	}
+	return local.NeuralEngine().PredictFullDecision(prompt)
+}
+
 // GetStats returns combined metrics from both the remote Jev router and the local small model.
 func (a *DecisionsFileAdapter) GetStats() map[string]any {
 	a.mu.RLock()

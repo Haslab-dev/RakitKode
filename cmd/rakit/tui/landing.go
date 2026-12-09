@@ -98,6 +98,9 @@ func (m Model) renderLandingPage() string {
 		fmt.Sprintf("  %-14s %s", statusStyle.Render("Active Model:"), m.modelLabel()),
 		fmt.Sprintf("  %-14s %s %s", statusStyle.Render("Permission:"), strings.ToUpper(mode), statusStyle.Render("("+modeDesc+")")),
 	}
+	if petLine := m.formatPetBannerLine(); petLine != "" {
+		cardLines = append(cardLines, petLine)
+	}
 	card := landingBoxStyle.Width(cardWidth).Render(strings.Join(cardLines, "\n"))
 
 	var sb strings.Builder

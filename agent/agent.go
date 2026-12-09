@@ -151,7 +151,9 @@ type Session struct {
 	SessionAllow     []permission.Rule   `json:"permission_allow,omitempty"`
 	PendingTools     []ContentBlock      `json:"pending_tools,omitempty"`
 	PendingQuestions []tools.AskQuestion `json:"pending_questions,omitempty"`
-	Dialect          string              `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
+	Dialect               string               `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
+	PinnedTools           []llm.ToolDefinition `json:"-"`                 // sticky per-session tools for KV-cache prefix stability
+	LastPrefixFingerprint string               `json:"-"`
 	// ContextTokens is the provider-reported prompt size of the last request
 	// (real context window usage; 0 until the first model call of a session).
 	ContextTokens int `json:"contextTokens,omitempty"`
@@ -2181,7 +2183,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			brainCtx = buildBrainContext(br, currentSess)
 		}
 	}
-	// Phase tracking line: also once per turn, stable within the turn.
+	memCtx := ""
+	if m.memoryMgr != nil {
+		memCtx = m.memoryMgr.FormatPromptBudget(4000)
+	}
+	// Phase tracking line: rides in volatile tail so phase transitions never bust prefix cache.
 	phaseCtx := buildSessionPhaseContext(currentSess)
 
 	<-routeDone
@@ -2189,6 +2195,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	routedCategory := ""
 	if routeDec != nil {
 		routedCategory = routeDec.Category
+	}
+	var panduDec decisions.FullDecision
+	if m.decAdapter != nil && lastUserPrompt != "" {
+		panduDec = m.decAdapter.PredictFullDecision(lastUserPrompt)
 	}
 	m.mu.RLock()
 	turnModel := ""
@@ -2203,7 +2213,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	if turnModel == "" && m.llmClient != nil {
 		turnModel = m.llmClient.GetActiveModel()
 	}
-	turnTier := ClassifyTaskTier(lastUserPrompt, routedCategory, turnHasGoal, turnPlanMode)
+	turnTier := ClassifyTaskTierWithDecision(lastUserPrompt, routedCategory, panduDec, turnHasGoal, turnPlanMode)
 	if turnTier == "fast" && os.Getenv("RAKIT_FAST_TIER") != "0" && m.GetOrchestrationConfig().AutoRoute {
 		if fast := m.resolveModelTier("fast", "routine", turnModel); fast != "" {
 			turnModel = fast
@@ -2222,6 +2232,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	verificationNudges := 0
 	editedSinceLastVerify := false
 	pendingVerificationNudge := false
+	readOnlyCallsInTurn := 0
 	streamTimeoutRetries := 0
 	contextOverflowRetries := 0
 	const maxContextOverflowRetries = 5
@@ -2345,16 +2356,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if orchCtx != "" {
 			sysContent += "\n\n" + orchCtx
 		}
-		if m.memoryMgr != nil {
-			if memPrompt := m.memoryMgr.FormatPromptBudget(4000); memPrompt != "" {
-				sysContent += "\n\n" + memPrompt
-			}
+		if memCtx != "" {
+			sysContent += "\n\n" + memCtx
 		}
 		if brainCtx != "" {
 			sysContent += "\n\n" + brainCtx
-		}
-		if phaseCtx != "" {
-			sysContent += "\n\n" + phaseCtx
 		}
 		if m.pluginMgr != nil {
 			prompts := m.pluginMgr.ActiveSystemPrompts()
@@ -2367,6 +2373,18 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// Volatile runtime context rides in a trailing system-reminder message
 		// so it never invalidates the cached prefix.
 		var volatileParts []string
+		if phaseCtx != "" {
+			volatileParts = append(volatileParts, phaseCtx)
+		}
+		if isFinalSummaryStep {
+			volatileParts = append(volatileParts, maxStepsPrompt)
+		}
+		if !panduDec.ShouldDelegate && panduDec.Model != "" && turnTier == "fast" {
+			volatileParts = append(volatileParts, "Direct execution preferred: handle with parallel read/search, do not spawn a subagent.")
+		}
+		if readOnlyCallsInTurn >= 6 && !editedSinceLastVerify && !turnHasGoal {
+			volatileParts = append(volatileParts, "Context gathered (6+ reads). Stop exploring and synthesize your concise answer/design now (keep output focused and under ~1500 words).")
+		}
 		if folder != "" {
 			if gitBlock := buildGitStatusBlock(folder); gitBlock != "" {
 				volatileParts = append(volatileParts, gitBlock)
@@ -2437,10 +2455,6 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			}
 			volatileParts = append(volatileParts, strings.TrimRight(pb.String(), "\n"))
 		}
-		volatileContent := ""
-		if len(volatileParts) > 0 {
-			volatileContent = "<system-reminder>\n" + strings.Join(volatileParts, "\n\n") + "\n</system-reminder>"
-		}
 		messages := []llm.LLMMessage{
 			{Role: llm.RoleSystem, Content: sysContent},
 		}
@@ -2456,31 +2470,89 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 
 		// Fetch tool definitions (built-ins + MCP tools registered into the
-		// registry; filtered by Jev router if active; dialect mode will strip these and use in-band text calls).
+		// registry; sticky per-session to preserve KV-cache prefix across steps & turns).
 		var toolDefs []llm.ToolDefinition
 		if isFinalSummaryStep {
 			// Opencode graceful exhaustion: disable all tools and mandate text-only summary
 			toolDefs = nil
-			sysContent += "\n\n" + maxStepsPrompt
-		} else if jevRouted {
-			toolDefs = routedTools
-			toolDefs = FlattenToolDefinitions(toolDefs)
 		} else {
-			toolDefs = m.toolReg.Definitions()
-			toolDefs = FlattenToolDefinitions(toolDefs)
-		}
+			m.mu.RLock()
+			var pinned []llm.ToolDefinition
+			if sess != nil && len(sess.PinnedTools) > 0 {
+				pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
+				copy(pinned, sess.PinnedTools)
+			}
+			m.mu.RUnlock()
 
-		// Filter out tools that are blocked for this session's role/permissions
-		if sess != nil && len(toolDefs) > 0 {
-			var allowedDefs []llm.ToolDefinition
-			for _, td := range toolDefs {
-				if m.isToolAllowedForSession(sess, td.Function.Name) {
-					allowedDefs = append(allowedDefs, td)
+			if len(pinned) > 0 {
+				toolDefs = pinned
+				if jevRouted && len(routedTools) > 0 {
+					names := make([]string, 0, len(routedTools))
+					for _, rt := range routedTools {
+						names = append(names, rt.Function.Name)
+					}
+					volatileParts = append(volatileParts, "Focus tools for this turn: "+strings.Join(names, ", "))
+				}
+			} else {
+				if jevRouted {
+					toolDefs = FlattenToolDefinitions(routedTools)
+				} else {
+					toolDefs = FlattenToolDefinitions(m.toolReg.Definitions())
+				}
+				if sess != nil && len(toolDefs) > 0 {
+					var allowedDefs []llm.ToolDefinition
+					for _, td := range toolDefs {
+						if m.isToolAllowedForSession(sess, td.Function.Name) {
+							allowedDefs = append(allowedDefs, td)
+						}
+					}
+					toolDefs = allowedDefs
+				}
+				// Fast-tier schema pruning on turn 1 before pinning.
+				if turnTier == "fast" && len(toolDefs) > 8 {
+					lp := strings.ToLower(lastUserPrompt)
+					pruned := make([]llm.ToolDefinition, 0, len(toolDefs))
+					for _, td := range toolDefs {
+						name := td.Function.Name
+						isHeavyAux := strings.HasPrefix(name, "computer_") ||
+							strings.HasPrefix(name, "board") ||
+							name == "schedule" || name == "cancel_schedule" || name == "list_schedules" ||
+							name == "select_subagent" || name == "list_subagents" || name == "get_subagent_output"
+						if isHeavyAux && !strings.Contains(lp, strings.SplitN(name, "_", 2)[0]) {
+							continue
+						}
+						pruned = append(pruned, td)
+					}
+					if len(pruned) > 0 {
+						toolDefs = pruned
+					}
+				}
+				sort.Slice(toolDefs, func(i, j int) bool {
+					return toolDefs[i].Function.Name < toolDefs[j].Function.Name
+				})
+				if sess != nil && len(toolDefs) > 0 {
+					m.mu.Lock()
+					sess.PinnedTools = make([]llm.ToolDefinition, len(toolDefs))
+					copy(sess.PinnedTools, toolDefs)
+					m.mu.Unlock()
 				}
 			}
-			toolDefs = allowedDefs
 		}
 		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v)", sessionID, turnNum, len(toolDefs), jevRouted)
+
+		volatileContent := ""
+		if len(volatileParts) > 0 {
+			volatileContent = "<system-reminder>\n" + strings.Join(volatileParts, "\n\n") + "\n</system-reminder>"
+		}
+		if sess != nil && !isFinalSummaryStep && dialect != "xml" {
+			fp := llm.PrefixFingerprint(messages[:1], toolDefs)
+			m.mu.Lock()
+			if sess.LastPrefixFingerprint != "" && sess.LastPrefixFingerprint != fp {
+				log.Printf("[cache:%s] CACHE PREFIX BUST: %s -> %s (turn %d)", sessionID, sess.LastPrefixFingerprint, fp, turnNum)
+			}
+			sess.LastPrefixFingerprint = fp
+			m.mu.Unlock()
+		}
 
 		var dialectScanner *xmlDialectScanner
 		// Apply any late system-prompt additions (e.g. the final-summary
@@ -2527,6 +2599,19 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		var toolCallOrder []int
 
 		llmCtx := llm.WithSessionID(stepCtx, sessionID)
+		if m.llmClient != nil && m.llmClient.IsDeepSeekOrGLM(turnModel) {
+			if turnTier == "fast" {
+				llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortOff)
+			} else if m.llmClient.ActiveReasoningEffort() == "" {
+				if turnPlanMode || turnHasGoal {
+					llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortMedium)
+				} else if os.Getenv("RAKIT_DEFAULT_REASONING_EFFORT") != "unset" {
+					// Cap default thinking on GLM & DeepSeek reasoning turns to "low"
+					// so they don't spend 3-5s/turn on unbounded <think> tokens.
+					llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortLow)
+				}
+			}
+		}
 		if m.llmClient == nil {
 			cleanupStep()
 			m.finishTurn(sessionID, "no llm client configured")
@@ -2992,6 +3077,12 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 			spent, fatal, failures := m.executeScheduledBatch(stepCtx, sessionID, toolCalls, turnNum)
 			editedSinceLastVerify = trackVerificationState(toolCalls, failures, editedSinceLastVerify)
+			for _, tc := range toolCalls {
+				switch strings.ToLower(tc.Name) {
+				case "read", "read_file", "read_multiple", "search", "index", "find", "glob":
+					readOnlyCallsInTurn++
+				}
+			}
 			budgetSpent += spent
 			if failures > 0 {
 				consecutiveToolFailures += failures
@@ -4260,6 +4351,12 @@ func (b *sessionBridge) SelectSubagent(task string) (map[string]any, error) {
 // reasoning models) while preserving "reasoning" for complex planning,
 // architecture, debugging, and multi-file engineering tasks.
 func ClassifyTaskTier(prompt string, category string, hasActiveGoal bool, isPlanMode bool) string {
+	return ClassifyTaskTierWithDecision(prompt, category, decisions.FullDecision{}, hasActiveGoal, isPlanMode)
+}
+
+// ClassifyTaskTierWithDecision combines Pandu-Micro's multi-head neural decision
+// (<40µs) with explicit guardrails to route routine tasks to the "fast" tier.
+func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.FullDecision, hasActiveGoal bool, isPlanMode bool) string {
 	if hasActiveGoal || isPlanMode || category == "planning" {
 		return "reasoning"
 	}
@@ -4277,6 +4374,18 @@ func ClassifyTaskTier(prompt string, category string, hasActiveGoal bool, isPlan
 	for _, kw := range reasoningKeywords {
 		if strings.Contains(p, kw) {
 			return "reasoning"
+		}
+	}
+	if dec.NeedsTools > 0 && dec.NeedsTools < 0.40 {
+		return "fast"
+	}
+	if (dec.ShouldDelegate && dec.DelegateConf >= 0.65) || strings.EqualFold(dec.Role, "planning") {
+		return "reasoning"
+	}
+	switch dec.Category {
+	case "read", "git", "explore", "none":
+		if !dec.ShouldDelegate {
+			return "fast"
 		}
 	}
 	return "fast"
@@ -4514,6 +4623,18 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 	}
 	if subModel != "" {
 		subSess.Model = subModel
+	}
+	if subSess.MaxSteps == 0 {
+		subCap := envInt("RAKIT_SUBAGENT_MAX_STEPS", 0)
+		if subCap <= 0 {
+			switch roleFilter {
+			case RoleResearch, RoleReviewer, RoleTesting:
+				subCap = 12
+			default:
+				subCap = 25
+			}
+		}
+		subSess.MaxSteps = subCap
 	}
 	if customPrompt != "" {
 		subSess.CustomPrompt = customPrompt
@@ -6361,7 +6482,9 @@ Instruction precedence: this system prompt defines your identity and rules for t
 - When a task is ambiguous, ask a clarifying question instead of guessing.
 
 ## Direct Action & Anti-Looping (CRITICAL)
-- **Concise Thinking**: Keep internal reasoning brief and actionable (aim for under 30-50 lines). Never draft full code implementations, entire file contents, or exhaustive pixel/math coordinate proofs in your reasoning thoughts. Decide what to do and IMMEDIATELY call the appropriate tool (write, edit, bash).
+- **Concise Thinking**: Keep internal reasoning to 3-5 short decision sentences (never draft code, entire file contents, or exhaustive proofs in thinking blocks). Decide and IMMEDIATELY call the tool.
+- **Parallel Tool Calls**: Emit all independent read, search, grep, and list calls together in ONE turn instead of serial roundtrips. Prefer 'read_multiple' when reading >1 file or range.
+- **Targeted Edits & Scope Discipline**: Prefer 'edit' / 'edit_file' (small diff) over full-file 'write'. Modify ONLY what the user explicitly requested (e.g. if asked for exported functions, do not touch unexported helpers).
 - **Draft in Files, Not Thoughts**: Write code directly into files using write/edit. Do not mentally simulate 100+ lines of code inside thinking blocks.
 - **No Rabbit Holes**: Do not get sidetracked searching through dozens of skills, probing deep system asset font directories, or debating package stubs. If a user asks for motion graphics or video (e.g. using Remotion, Hyperframe, HTML5 canvas), build the composition directly in '~/.forge-ade/motion/motion.html' or workspace files using standard React/Remotion/Canvas code without endless pre-flight exploration.
 - **ForgeADE Studio Motion & Hyperframe**: In ForgeADE Studio, **Hyperframe** (and HyperFrames) is ForgeADE's native 60fps seekable canvas & frame architecture rendered live in '~/.forge-ade/motion/motion.html'. It is NOT an external npm package that needs downloading. When the user asks for motion graphics with Hyperframe and Remotion, write the composition directly into '~/.forge-ade/motion/motion.html' (HTML5 Canvas 1920x1080 60fps with spring physics) or workspace Remotion files.

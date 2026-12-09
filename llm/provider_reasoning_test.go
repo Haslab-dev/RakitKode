@@ -318,4 +318,36 @@ func TestFindFastModelForDeepSeekAndGLM(t *testing.T) {
 	if got := c.FindFastModelFor("custom-mock-model"); got != "custom-mock-model" {
 		t.Errorf("FindFastModelFor(custom-mock-model) = %q, want custom-mock-model", got)
 	}
+	if fam := providerFamily("prov-1794969055943", "https://apig-ai.inadigital.co.id/v1", "inadigital-flash"); fam != "deepseek" {
+		t.Errorf("providerFamily(inadigital-flash) = %q, want deepseek", fam)
+	}
+	if fam := providerFamily("prov-1794969055943", "https://apig-ai.inadigital.co.id/v1", "inadigital-pro"); fam != "qwen" {
+		t.Errorf("providerFamily(inadigital-pro) = %q, want qwen", fam)
+	}
+	if fam := providerFamily("prov-1794969055943", "https://apig-ai.inadigital.co.id/v1", "gemini-4-hydrogen-medium"); fam != "gemini" {
+		t.Errorf("providerFamily(gemini-4-hydrogen-medium) = %q, want gemini", fam)
+	}
+	if !IsFastModel("inadigital-flash") {
+		t.Errorf("IsFastModel(inadigital-flash) = false, want true")
+	}
+	if !IsReasoningModel("inadigital-pro") {
+		t.Errorf("IsReasoningModel(inadigital-pro) = false, want true")
+	}
+	if fam := providerFamily("zhipu", "https://api.z.ai/v1", "inadigital-flash"); fam != "deepseek" {
+		t.Errorf("providerFamily(zhipu, inadigital-flash) = %q, want deepseek", fam)
+	}
+
+	c2 := NewLLMClient(t.TempDir())
+	c2.profiles = []ProviderProfile{
+		{
+			ID:              "zai",
+			Name:            "Z.AI GLM Coding Plan",
+			BaseURL:         "https://api.z.ai/api/coding/paas/v4",
+			Enabled:         true,
+			AvailableModels: []string{"glm-4.5-air", "glm-5.3-flash", "glm-5.4"},
+		},
+	}
+	if got := c2.FindFastModelFor("glm-5.4"); got != "glm-4.5-air" {
+		t.Errorf("FindFastModelFor(glm-5.4) with Z.AI profile = %q, want glm-4.5-air", got)
+	}
 }
