@@ -230,3 +230,92 @@ func TestUnsetEffortInjectsNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestGLM53PlusNeverSendsThinkingDisabledAcrossProviders(t *testing.T) {
+	models := []string{
+		"glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3-air",
+		"glm-5.4", "glm-5.4-plus", "glm-5.5", "glm-6.0",
+		"z-ai/glm-5.3", "zhipu/glm-5.4:free",
+	}
+	providers := []struct {
+		id, baseURL string
+	}{
+		{"zhipu", "https://open.bigmodel.cn/api/paas/v4"},
+		{"zai", "https://api.z.ai/api/coding/paas/v4"},
+		{"glm", "https://api.z.ai/api/paas/v4"},
+		{"openrouter", "https://openrouter.ai/api/v1"},
+		{"custom-gw", "https://gateway.example.com/v1"},
+	}
+	for _, p := range providers {
+		for _, m := range models {
+			for _, eff := range []string{"off", "none"} {
+				fam := providerFamily(p.id, p.baseURL, m)
+				body := map[string]interface{}{}
+				applyReasoningParams(body, fam, m, eff)
+				if th, ok := body["thinking"].(map[string]interface{}); ok && th["type"] == "disabled" {
+					t.Fatalf("provider=%s model=%s effort=%s: sent thinking=disabled: %#v", p.id, m, eff, body)
+				}
+				if r, ok := body["reasoning"].(map[string]interface{}); ok && r["enabled"] == false {
+					t.Fatalf("provider=%s model=%s effort=%s: sent reasoning.enabled=false: %#v", p.id, m, eff, body)
+				}
+			}
+		}
+	}
+}
+
+func TestDeepSeekToolLoopReasoningContentPreservedAndBackfilled(t *testing.T) {
+	msgs := []LLMMessage{
+		{Role: RoleSystem, Content: "sys"},
+		{Role: RoleUser, Content: "turn 1"},
+		{Role: RoleAssistant, Content: " ", ReasoningContent: "old thought", ToolCalls: []ToolCall{{ID: "c1", Type: "function"}}},
+		{Role: RoleTool, Content: "res1", ToolCallID: "c1"},
+		{Role: RoleUser, Content: "turn 2"},
+		{Role: RoleAssistant, Content: " ", ReasoningContent: "active thought", ToolCalls: []ToolCall{{ID: "c2", Type: "function"}}},
+		{Role: RoleTool, Content: "res2", ToolCallID: "c2"},
+		{Role: RoleAssistant, Content: " ", ReasoningContent: "", ToolCalls: []ToolCall{{ID: "c3", Type: "function"}}},
+		{Role: RoleTool, Content: "res3", ToolCallID: "c3"},
+	}
+
+	// DeepSeek direct or aggregator: preserves active thought, backfills missing in tool loop, clears prior turn.
+	for _, tc := range []struct{ fam, model string }{
+		{"deepseek", "deepseek-reasoner"},
+		{"openrouter", "deepseek/deepseek-reasoner"},
+		{"deepseek", "deepseek-ai/deepseek-r1"},
+	} {
+		reqBody := map[string]interface{}{"thinking": map[string]interface{}{"type": "enabled"}}
+		got := sanitizeMessagesReasoningContent(tc.fam, tc.model, reqBody, msgs)
+		if got[2].ReasoningContent != "" {
+			t.Errorf("%s/%s: prior turn reasoning_content should be cleared, got %q", tc.fam, tc.model, got[2].ReasoningContent)
+		}
+		if got[5].ReasoningContent != "active thought" {
+			t.Errorf("%s/%s: active tool-loop reasoning_content lost, got %q", tc.fam, tc.model, got[5].ReasoningContent)
+		}
+		if got[7].ReasoningContent == "" {
+			t.Errorf("%s/%s: missing reasoning_content in active tool-loop must be backfilled", tc.fam, tc.model)
+		}
+	}
+
+	// Strict OpenAI strips reasoning_content.
+	gotOAI := sanitizeMessagesReasoningContent("openai", "gpt-4o", map[string]interface{}{}, msgs)
+	for i, m := range gotOAI {
+		if m.ReasoningContent != "" {
+			t.Errorf("openai msg[%d] should strip reasoning_content, got %q", i, m.ReasoningContent)
+		}
+	}
+}
+
+func TestFindFastModelForDeepSeekAndGLM(t *testing.T) {
+	c := NewLLMClient(t.TempDir())
+	if got := c.FindFastModelFor("deepseek-reasoner"); got != "deepseek-chat" {
+		t.Errorf("FindFastModelFor(deepseek-reasoner) = %q, want deepseek-chat", got)
+	}
+	if got := c.FindFastModelFor("glm-5.3"); got != "glm-5.3-flash" {
+		t.Errorf("FindFastModelFor(glm-5.3) = %q, want glm-5.3-flash", got)
+	}
+	if got := c.FindFastModelFor("glm-4.7"); got != "glm-4.5-flash" {
+		t.Errorf("FindFastModelFor(glm-4.7) = %q, want glm-4.5-flash", got)
+	}
+	if got := c.FindFastModelFor("custom-mock-model"); got != "custom-mock-model" {
+		t.Errorf("FindFastModelFor(custom-mock-model) = %q, want custom-mock-model", got)
+	}
+}

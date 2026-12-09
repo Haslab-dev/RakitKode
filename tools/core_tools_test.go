@@ -290,6 +290,10 @@ func (m *mockSessionBridge) GetSubagents() []SubagentSummary {
 	}
 }
 
+func (m *mockSessionBridge) RepairStructuredOutput(ctx context.Context, rawOutput string, schemaStr string, validationErr string) (string, error) {
+	return rawOutput, nil
+}
+
 func (m *mockSessionBridge) WaitSubagent(ctx context.Context, subID string, timeout time.Duration) (map[string]any, error) {
 	return map[string]any{
 		"subagent_id": subID,

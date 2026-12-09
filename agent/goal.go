@@ -513,7 +513,8 @@ func SynthesizeGoalFromChat(ctx context.Context, llmClient *llm.LLMClient, messa
 	evalCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	resp, err := llmClient.Chat(evalCtx, []llm.LLMMessage{
+	fastModel := llmClient.FindFastModelFor(llmClient.GetActiveModel())
+	resp, err := llmClient.ChatWithModel(evalCtx, fastModel, []llm.LLMMessage{
 		{Role: llm.RoleSystem, Content: goalSynthesisSystemInstruction},
 		{Role: llm.RoleUser, Content: userContent},
 	}, nil)
@@ -579,7 +580,8 @@ func (m *Manager) EvaluateGoalCompletion(ctx context.Context, sessionID string, 
 	evalCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	resp, err := m.llmClient.Chat(evalCtx, []llm.LLMMessage{
+	fastModel := m.resolveModelTier("fast", "eval", m.llmClient.GetActiveModel())
+	resp, err := m.llmClient.ChatWithModel(evalCtx, fastModel, []llm.LLMMessage{
 		{Role: llm.RoleSystem, Content: goalEvaluatorSystemInstruction},
 		{Role: llm.RoleUser, Content: userContent},
 	}, nil)

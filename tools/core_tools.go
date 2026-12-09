@@ -101,6 +101,7 @@ type SessionBridge interface {
 	SelectSubagent(task string) (map[string]any, error)
 	GetSubagents() []SubagentSummary
 	WaitSubagent(ctx context.Context, subID string, timeout time.Duration) (map[string]any, error)
+	RepairStructuredOutput(ctx context.Context, rawOutput string, schemaStr string, validationErr string) (string, error)
 
 	// Scheduler / Timer capabilities
 	ScheduleTimer(duration time.Duration, cronExpr string, prompt string, taskID string) (string, error)

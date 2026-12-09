@@ -162,11 +162,12 @@ func normalizeErrCode(v any) string {
 }
 
 type LLMMessage struct {
-	Role       Role        `json:"role"`
-	Content    interface{} `json:"content"`
-	Name       string      `json:"name,omitempty"`
-	ToolCallID string      `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
+	Role             Role        `json:"role"`
+	Content          interface{} `json:"content"`
+	ReasoningContent string      `json:"reasoning_content,omitempty"`
+	Name             string      `json:"name,omitempty"`
+	ToolCallID       string      `json:"tool_call_id,omitempty"`
+	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
 }
 
 type ToolCall struct {
@@ -878,7 +879,7 @@ func providerFamily(providerID, baseURL, model string) string {
 		fam = "openrouter"
 	case pid == "anthropic" || strings.Contains(host, "anthropic.com"):
 		fam = "anthropic"
-	case pid == "zhipu" || pid == "glm" || strings.Contains(host, "bigmodel.cn") || strings.Contains(host, ".z.ai"):
+	case pid == "zhipu" || pid == "glm" || pid == "zai" || pid == "z-ai" || pid == "z.ai" || strings.Contains(host, "bigmodel.cn") || strings.Contains(host, ".z.ai"):
 		fam = "glm"
 	case pid == "deepseek" || strings.Contains(host, "deepseek.com"):
 		fam = "deepseek"
@@ -903,13 +904,26 @@ func providerFamily(providerID, baseURL, model string) string {
 	return fam
 }
 
+// stripVendorAndTag normalizes a model ID by lowercasing and removing any
+// leading "vendor/" prefix and trailing ":tag" suffix (e.g. "z-ai/glm-5.3:free" -> "glm-5.3").
+func stripVendorAndTag(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	if i := strings.Index(m, ":"); i >= 0 {
+		m = m[:i]
+	}
+	return m
+}
+
 // modelFamily infers the request dialect from a model name. It is the single
 // source of truth for name-based routing: both the request path and the
 // capability registry resolve families through providerFamily, so they can
 // never disagree (a Claude model behind an aggregator used to be treated as
 // generic OpenAI and got a reasoning_effort that Anthropic ignores).
 func modelFamily(model string) string {
-	m := strings.ToLower(model)
+	m := stripVendorAndTag(model)
 	switch {
 	case strings.HasPrefix(m, "glm-"):
 		return "glm"
@@ -940,10 +954,34 @@ func modelFamily(model string) string {
 }
 
 // glmForcedThinking reports whether the GLM model always thinks and cannot
-// be switched off (Z.AI docs: GLM-5.3, GLM-5.3-Flash*, GLM-5.4).
+// be switched off (Z.AI docs: GLM-5.3+ including GLM-5.3, GLM-5.3-Flash*, GLM-5.4, etc.).
 func glmForcedThinking(model string) bool {
-	m := strings.ToLower(model)
-	return m == "glm-5.3" || m == "glm-5.4" || strings.HasPrefix(m, "glm-5.3-flash")
+	m := stripVendorAndTag(model)
+	if !strings.HasPrefix(m, "glm-") {
+		return false
+	}
+	rest := strings.TrimPrefix(m, "glm-")
+	// Extract leading major[.minor] version numbers.
+	end := 0
+	for end < len(rest) && ((rest[end] >= '0' && rest[end] <= '9') || rest[end] == '.') {
+		end++
+	}
+	if end == 0 {
+		return false
+	}
+	ver := strings.TrimRight(rest[:end], ".")
+	parts := strings.SplitN(ver, ".", 3)
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minor := 0
+	if len(parts) > 1 && parts[1] != "" {
+		if minVal, err := strconv.Atoi(parts[1]); err == nil {
+			minor = minVal
+		}
+	}
+	return major > 5 || (major == 5 && minor >= 3)
 }
 
 // reasoningParamKeys lists every request field applyReasoningParams may
@@ -1063,6 +1101,10 @@ func applyReasoningParams(reqBody map[string]interface{}, family, model, effort 
 		return true
 	case "openrouter":
 		if !enabled {
+			if !capb.CanDisable {
+				reqBody["reasoning"] = map[string]interface{}{"effort": firstOr(capb.Levels, EffortLow)}
+				return true
+			}
 			reqBody["reasoning"] = map[string]interface{}{"enabled": false}
 			return true
 		}
@@ -1075,6 +1117,85 @@ func applyReasoningParams(reqBody map[string]interface{}, family, model, effort 
 		reqBody["reasoning_effort"] = level
 		return true
 	}
+}
+
+// supportsReasoningContentField reports whether the provider/model dialect
+// accepts (or requires) `reasoning_content` on assistant messages in tool loops.
+func supportsReasoningContentField(family, model string) bool {
+	eff := family
+	if eff == "openrouter" {
+		eff = modelFamily(model)
+	}
+	switch eff {
+	case "deepseek", "glm", "doubao", "kimi", "minimax", "mimo", "ling", "qwen":
+		return true
+	}
+	return false
+}
+
+// isDeepSeekThinkingActive reports whether the request targets a DeepSeek model
+// with thinking active (either deepseek-reasoner / r1 or thinking.type == "enabled").
+func isDeepSeekThinkingActive(family, model string, reqBody map[string]interface{}) bool {
+	eff := family
+	if eff == "openrouter" {
+		eff = modelFamily(model)
+	}
+	if eff != "deepseek" {
+		return false
+	}
+	m := stripVendorAndTag(model)
+	if strings.Contains(m, "reasoner") || strings.Contains(m, "-r1") {
+		return true
+	}
+	if th, ok := reqBody["thinking"].(map[string]interface{}); ok {
+		if t, _ := th["type"].(string); t == "enabled" {
+			return true
+		}
+	}
+	if r, ok := reqBody["reasoning"].(map[string]interface{}); ok {
+		if effStr, _ := r["effort"].(string); effStr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeMessagesReasoningContent ensures `reasoning_content` is preserved on
+// assistant tool-call messages during active tool loops for DeepSeek/GLM/etc.,
+// backfilled with a non-empty placeholder on DeepSeek thinking tool-loops if
+// missing (preventing HTTP 400), and stripped for strict OpenAI/Anthropic/Gemini/Mistral
+// endpoints and completed prior turns.
+func sanitizeMessagesReasoningContent(family, model string, reqBody map[string]interface{}, messages []LLMMessage) []LLMMessage {
+	if len(messages) == 0 {
+		return messages
+	}
+	supports := supportsReasoningContentField(family, model)
+	dsThinking := isDeepSeekThinkingActive(family, model, reqBody)
+
+	lastUserIdx := -1
+	for i, m := range messages {
+		if m.Role == RoleUser {
+			lastUserIdx = i
+		}
+	}
+
+	out := make([]LLMMessage, len(messages))
+	copy(out, messages)
+	for i := range out {
+		m := &out[i]
+		if !supports {
+			m.ReasoningContent = ""
+			continue
+		}
+		if m.Role != RoleAssistant || len(m.ToolCalls) == 0 || i <= lastUserIdx {
+			m.ReasoningContent = ""
+			continue
+		}
+		if m.ReasoningContent == "" && dsThinking {
+			m.ReasoningContent = " "
+		}
+	}
+	return out
 }
 
 func (c *LLMClient) SetActiveModel(providerID string, model string) {
@@ -1589,6 +1710,12 @@ func (c *LLMClient) Chat(ctx context.Context, messages []LLMMessage, tools []Too
 	return c.ChatWithProvider(ctx, providerID, model, messages, tools)
 }
 
+// ChatWithModel sends a non-streaming chat completion targeting the given model
+// (resolving its provider automatically when needed).
+func (c *LLMClient) ChatWithModel(ctx context.Context, model string, messages []LLMMessage, tools []ToolDefinition) (*LLMResponse, error) {
+	return c.ChatWithModelStreamDetailed(ctx, model, messages, tools, nil, nil)
+}
+
 func (c *LLMClient) ChatWithStream(ctx context.Context, messages []LLMMessage, tools []ToolDefinition, onChunk func(deltaContent string, deltaReasoning string)) (*LLMResponse, error) {
 	c.mu.RLock()
 	providerID := c.providerID
@@ -1696,11 +1823,9 @@ func (c *LLMClient) ChatWithProviderStream(
 	}
 
 	isStreaming := onChunk != nil
-	reqMessages, reqTools := PreparePayloadWithCache(targetProviderID, model, messages, tools)
 	reqBody := map[string]interface{}{
-		"model":    model,
-		"messages": reqMessages,
-		"stream":   isStreaming,
+		"model":  model,
+		"stream": isStreaming,
 	}
 	if isStreaming && supportsIncludeUsage(targetProviderID, baseURL) {
 		reqBody["stream_options"] = map[string]interface{}{"include_usage": true}
@@ -1709,14 +1834,6 @@ func (c *LLMClient) ChatWithProviderStream(
 	// machine, improving automatic prefix-cache hits.
 	if sid := SessionIDFrom(ctx); sid != "" {
 		reqBody["prompt_cache_key"] = sid
-	}
-
-	if len(tools) > 0 {
-		reqBody["tools"] = reqTools
-	}
-	if os.Getenv("RAKIT_DEBUG") != "" {
-		log.Printf("[cache] provider=%s model=%s tools=%d msgs=%d prefix=%s",
-			targetProviderID, model, len(tools), len(messages), PrefixFingerprint(messages, tools))
 	}
 
 	// Normalize reasoning effort ("off", "low", "medium", "high") so gateways
@@ -1733,6 +1850,17 @@ func (c *LLMClient) ChatWithProviderStream(
 		// gateways ignore a bare `reasoning_effort`, which is what made the
 		// setting look broken before.
 		askReasoning = applyReasoningParams(reqBody, family, model, normEffort)
+	}
+
+	sanitizedMsgs := sanitizeMessagesReasoningContent(family, model, reqBody, messages)
+	reqMessages, reqTools := PreparePayloadWithCache(targetProviderID, model, sanitizedMsgs, tools)
+	reqBody["messages"] = reqMessages
+	if len(tools) > 0 {
+		reqBody["tools"] = reqTools
+	}
+	if os.Getenv("RAKIT_DEBUG") != "" {
+		log.Printf("[cache] provider=%s model=%s tools=%d msgs=%d prefix=%s",
+			targetProviderID, model, len(tools), len(messages), PrefixFingerprint(messages, tools))
 	}
 
 	reqCtx := ctx
@@ -2270,6 +2398,9 @@ func PreparePayloadWithCache(providerID, model string, messages []LLMMessage, to
 		}
 		if len(m.ToolCalls) > 0 {
 			mm["tool_calls"] = m.ToolCalls
+		}
+		if m.ReasoningContent != "" {
+			mm["reasoning_content"] = m.ReasoningContent
 		}
 		mm["content"] = m.Content
 		msgMaps[i] = mm

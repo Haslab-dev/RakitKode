@@ -2084,9 +2084,28 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	// is unreachable it blocks for its full client timeout, which otherwise
 	// sits entirely on the critical path before the first token.
 	var routedTools []llm.ToolDefinition
+	var routeDec *decisions.RouteDecision
 	jevRouted := false
 	routeDone := make(chan struct{})
 	probeStarted := false
+	var lastUserPrompt string
+	m.mu.RLock()
+	if sess := m.sessions[sessionID]; sess != nil {
+		for i := len(sess.Messages) - 1; i >= 0; i-- {
+			if sess.Messages[i].Role == "user" {
+				for _, b := range sess.Messages[i].Content {
+					if b.Type == "text" && b.Text != "" {
+						lastUserPrompt = b.Text
+						break
+					}
+				}
+				if lastUserPrompt != "" {
+					break
+				}
+			}
+		}
+	}
+	m.mu.RUnlock()
 	if m.jevRouter != nil {
 		m.mu.RLock()
 		sess := m.sessions[sessionID]
@@ -2130,9 +2149,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			go func() {
 				defer close(routeDone)
 				if m.decAdapter != nil {
-					routedTools, _ = m.decAdapter.Route(ctx, goal, allTools)
+					routedTools, routeDec = m.decAdapter.Route(ctx, goal, allTools)
 				} else {
-					routedTools, _ = m.jevRouter.Route(ctx, goal, allTools)
+					routedTools, routeDec = m.jevRouter.Route(ctx, goal, allTools)
 				}
 				m.mu.Lock()
 				m.routingGoals[sessionID] = goal
@@ -2167,6 +2186,30 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 	<-routeDone
 
+	routedCategory := ""
+	if routeDec != nil {
+		routedCategory = routeDec.Category
+	}
+	m.mu.RLock()
+	turnModel := ""
+	turnHasGoal := false
+	turnPlanMode := false
+	if currentSess != nil {
+		turnModel = currentSess.Model
+		turnHasGoal = currentSess.Goal != nil && currentSess.Goal.Status == "active"
+		turnPlanMode = currentSess.PermissionMode == string(permission.ModePlan)
+	}
+	m.mu.RUnlock()
+	if turnModel == "" && m.llmClient != nil {
+		turnModel = m.llmClient.GetActiveModel()
+	}
+	turnTier := ClassifyTaskTier(lastUserPrompt, routedCategory, turnHasGoal, turnPlanMode)
+	if turnTier == "fast" && os.Getenv("RAKIT_FAST_TIER") != "0" && m.GetOrchestrationConfig().AutoRoute {
+		if fast := m.resolveModelTier("fast", "routine", turnModel); fast != "" {
+			turnModel = fast
+		}
+	}
+
 	budgetSpent := 0
 	consecutiveToolFailures := 0
 	// Keep the full transcript by default. Sliding the window one message per
@@ -2180,6 +2223,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	editedSinceLastVerify := false
 	pendingVerificationNudge := false
 	streamTimeoutRetries := 0
+	contextOverflowRetries := 0
+	const maxContextOverflowRetries = 5
 	// Long-running turns must survive transient provider and network blips.
 	// Two attempts was too few for a task that runs for hours, so a single
 	// flaky window killed an otherwise healthy turn.
@@ -2487,7 +2532,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			m.finishTurn(sessionID, "no llm client configured")
 			return
 		}
-		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, sess.Model, messages, toolDefs,
+		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, turnModel, messages, toolDefs,
 			func(deltaContent string, deltaReasoning string) {
 				m.mu.Lock()
 				if deltaReasoning != "" {
@@ -2616,7 +2661,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				drainAndAppendSteering()
 				continue
 			}
-			if isContextOverflowError(err) && transcriptWindowSize > 6 {
+			if isContextOverflowError(err) && transcriptWindowSize > 6 && contextOverflowRetries < maxContextOverflowRetries {
+				contextOverflowRetries++
 				next := transcriptWindowSize / 2
 				if transcriptWindowSize >= len(sess.Messages) || transcriptWindowSize > 400 {
 					// First overflow: cut in one large chunk rather than
@@ -2629,10 +2675,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				if next >= transcriptWindowSize {
 					next = transcriptWindowSize / 2
 				}
-				log.Printf("[agent:%s] Context overflow detected (%v); auto-compacting transcript window from %d to %d and retrying step",
-					sessionID, err, transcriptWindowSize, next)
+				log.Printf("[agent:%s] Context overflow detected (%v); auto-compacting transcript window from %d to %d and retrying step (%d/%d)",
+					sessionID, err, transcriptWindowSize, next, contextOverflowRetries, maxContextOverflowRetries)
 				transcriptWindowSize = next
-				iter-- // Retry the same step with smaller window
 				continue
 			}
 			var idleTimeoutErr *llm.ErrStreamIdleTimeout
@@ -2686,7 +2731,6 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					transcriptWindowSize = len(sess.Messages) * 3 / 4
 				}
 				time.Sleep(1 * time.Second)
-				iter-- // Retry the same step
 				continue
 			}
 			// A content-filter refusal is a provider policy decision: the request
@@ -2741,6 +2785,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 		// Finalize the assistant message from the accumulated stream.
 		m.mu.Lock()
+		if resp.Reasoning != "" && assistant.Thinking() == "" {
+			assistant.appendThinking(resp.Reasoning)
+		}
 		for _, idx := range toolCallOrder {
 			if tc, ok := toolCallBuf[idx]; ok {
 				assistant.addToolCall(tc)
@@ -2775,7 +2822,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			}
 			sess.CacheHitRate = rate
 		}
-		activeModel := sess.Model
+		activeModel := turnModel
+		if activeModel == "" {
+			activeModel = sess.Model
+		}
 		if activeModel == "" && m.llmClient != nil {
 			activeModel = m.llmClient.GetActiveModel()
 		}
@@ -2806,6 +2856,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			},
 			"model":    activeModel,
 			"provider": m.inferProvider(activeModel),
+			"tier":     turnTier,
 		}
 		m.mu.Unlock()
 		m.emitAgentEvent(events.AgentUsage, sessionID, usageData)
@@ -2844,6 +2895,13 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				m.emitMessageEnd(sessionID, assistant)
 				m.emitSessionUpdate(sessionID)
 			}
+		}
+
+		// Hard step-limit guard: on the final summary step, never execute tool
+		// calls (even if emitted in-band) so execution always stops at <= max_steps.
+		if isFinalSummaryStep {
+			m.finishTurn(sessionID, "Agent reached maximum reasoning steps and provided summary of accomplishments and remaining work.")
+			return
 		}
 
 		// Permission gate: evaluate every call individually. Denied calls get
@@ -3143,8 +3201,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	m.mu.RLock()
 	sessEnd := m.sessions[sessionID]
 	hasActiveGoal := sessEnd != nil && sessEnd.Goal != nil && sessEnd.Goal.Status == "active"
+	explicitMaxSteps := sessEnd != nil && sessEnd.MaxSteps > 0
 	m.mu.RUnlock()
-	if ctx.Err() == nil && hasActiveGoal {
+	if ctx.Err() == nil && hasActiveGoal && !explicitMaxSteps && maxSteps <= 0 {
 		m.handleGoalTurnEnd(ctx, sessionID)
 		return
 	}
@@ -3736,7 +3795,12 @@ func (m *Manager) autoTitleSession(sessionID string, firstMessage string) {
 	defer cancel()
 
 	prompt := "Give this coding task a very short title (max 6 words, no quotes, no punctuation at the end). Task: " + firstMessage
-	resp, err := m.llmClient.Chat(ctx, []llm.LLMMessage{
+	activeModel := ""
+	if m.llmClient != nil {
+		activeModel = m.llmClient.GetActiveModel()
+	}
+	fastModel := m.resolveModelTier("fast", "title", activeModel)
+	resp, err := m.llmClient.ChatWithModel(ctx, fastModel, []llm.LLMMessage{
 		{Role: llm.RoleSystem, Content: "You generate concise chat session titles, like ChatGPT. Reply with only the title, max 6 words."},
 		{Role: llm.RoleUser, Content: prompt},
 	}, nil)
@@ -4192,29 +4256,62 @@ func (b *sessionBridge) SelectSubagent(task string) (map[string]any, error) {
 	return res, nil
 }
 
-// resolveModelTier maps a model tier ('weak' / 'strong' / 'inherit' / ”) or explicit model name
+// ClassifyTaskTier routes routine tasks to the "fast" tier (offloading them from
+// reasoning models) while preserving "reasoning" for complex planning,
+// architecture, debugging, and multi-file engineering tasks.
+func ClassifyTaskTier(prompt string, category string, hasActiveGoal bool, isPlanMode bool) string {
+	if hasActiveGoal || isPlanMode || category == "planning" {
+		return "reasoning"
+	}
+	p := strings.ToLower(strings.TrimSpace(prompt))
+	if p == "" || len(p) > 450 {
+		return "reasoning"
+	}
+	reasoningKeywords := []string{
+		"architect", "refactor", "design ", "debug", "root cause",
+		"race condition", "security audit", "vulnerability", "migrate",
+		"optimize", "implement ", "build a ", "create a new ", "fix ",
+		"perbaiki", "arsitektur", "investigasi", "analisis mendalam",
+		"step by step", "deep dive",
+	}
+	for _, kw := range reasoningKeywords {
+		if strings.Contains(p, kw) {
+			return "reasoning"
+		}
+	}
+	return "fast"
+}
+
+// resolveModelTier maps a model tier ('weak' / 'fast' / 'strong' / 'inherit' / ”) or explicit model name
 // to a concrete model based on the parent session's provider or configuration.
-// Maki Garbage Collector pattern: Weak models (Flash, Haiku, Mini) handle cheap exploration;
-// Strong models (Opus, Sonnet, Pro) retain master coordination.
+// Maki Garbage Collector pattern: Weak/Fast models (Flash, Haiku, Mini, DeepSeek-Chat) handle routine work;
+// Strong models (Opus, Sonnet, Pro, Reasoner) retain master coordination.
 func (m *Manager) resolveModelTier(tier string, role string, parentModel string) string {
 	cleanTier := strings.ToLower(strings.TrimSpace(tier))
-	if cleanTier == "" {
-		if role == string(RoleResearch) || role == "search" || role == "explore" {
+	if cleanTier == "" || cleanTier == "auto" {
+		switch strings.ToLower(strings.TrimSpace(role)) {
+		case string(RoleResearch), string(RoleReviewer), string(RoleTesting),
+			"search", "explore", "title", "summary", "eval", "repair", "routine", "fast":
 			cleanTier = "weak"
-		} else {
+		default:
 			cleanTier = "inherit"
 		}
 	}
 
 	if parentModel == "" && m.llmClient != nil {
-		parentModel = m.llmClient.GetConfig().Model
+		parentModel = m.llmClient.GetActiveModel()
 	}
 	pmLower := strings.ToLower(parentModel)
 
 	switch cleanTier {
 	case "weak", "cheap", "fast", "exploration", "flash", "haiku", "mini":
-		if strings.Contains(pmLower, "flash") || strings.Contains(pmLower, "mini") || strings.Contains(pmLower, "haiku") || strings.Contains(pmLower, "lite") {
+		if llm.IsFastModel(parentModel) {
 			return parentModel
+		}
+		if m.llmClient != nil {
+			if fast := m.llmClient.FindFastModelFor(parentModel); fast != "" {
+				return fast
+			}
 		}
 		var candidate string
 		if strings.Contains(pmLower, "claude") || strings.Contains(pmLower, "anthropic") {
@@ -4224,9 +4321,14 @@ func (m *Manager) resolveModelTier(tier string, role string, parentModel string)
 		} else if strings.Contains(pmLower, "gpt") || strings.Contains(pmLower, "o1") || strings.Contains(pmLower, "o3") || strings.Contains(pmLower, "openai") {
 			candidate = "gpt-4o-mini"
 		} else if strings.Contains(pmLower, "deepseek") {
-			candidate = "deepseek-v4-1-flash"
+			candidate = "deepseek-chat"
+		} else if strings.Contains(pmLower, "glm") {
+			candidate = "glm-5.3-flash"
 		}
 		if candidate != "" && m.llmClient != nil && m.llmClient.FindProviderForModel(candidate) != "" {
+			return candidate
+		}
+		if candidate != "" && llm.IsReasoningModel(parentModel) {
 			return candidate
 		}
 		if parentModel != "" {
@@ -4463,6 +4565,37 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 
 func (b *sessionBridge) WaitSubagent(ctx context.Context, subID string, timeout time.Duration) (map[string]any, error) {
 	return b.m.WaitSubagent(ctx, subID, timeout)
+}
+
+// RepairStructuredOutput performs a single fast-tier repair pass on invalid
+// structured output so it conforms to schemaStr.
+func (b *sessionBridge) RepairStructuredOutput(ctx context.Context, rawOutput string, schemaStr string, validationErr string) (string, error) {
+	if b.m == nil || b.m.llmClient == nil {
+		return "", fmt.Errorf("no LLM client available for structured output repair")
+	}
+	b.m.mu.RLock()
+	parentModel := ""
+	if sess, ok := b.m.sessions[b.sessionID]; ok {
+		parentModel = sess.Model
+	}
+	b.m.mu.RUnlock()
+	if parentModel == "" {
+		parentModel = b.m.llmClient.GetActiveModel()
+	}
+	fastModel := b.m.resolveModelTier("fast", "repair", parentModel)
+
+	repairCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	prompt := fmt.Sprintf("Validation error: %s\n\nTarget JSON Schema:\n%s\n\nInvalid output to repair:\n%s\n\nReturn ONLY valid JSON conforming strictly to the schema, with no markdown fences or commentary.", validationErr, schemaStr, rawOutput)
+	resp, err := b.m.llmClient.ChatWithModel(repairCtx, fastModel, []llm.LLMMessage{
+		{Role: llm.RoleSystem, Content: "You are a strict JSON repair assistant. Output ONLY valid JSON matching the given JSON Schema. Do not wrap in markdown fences or add explanations."},
+		{Role: llm.RoleUser, Content: prompt},
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
 }
 
 func (b *sessionBridge) GetSubagents() []tools.SubagentSummary {
@@ -5557,9 +5690,10 @@ func (m *Manager) messagesToLLM(msgs []AgentMessage) []llm.LLMMessage {
 				text = " "
 			}
 			out = append(out, llm.LLMMessage{
-				Role:      llm.RoleAssistant,
-				Content:   text,
-				ToolCalls: toolCalls,
+				Role:             llm.RoleAssistant,
+				Content:          text,
+				ReasoningContent: strings.TrimSpace(msg.Thinking()),
+				ToolCalls:        toolCalls,
 			})
 		case "tool":
 			for _, b := range msg.ToolResultBlocks() {
