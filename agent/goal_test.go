@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -499,5 +501,38 @@ func TestGoalAndPhaseOmitUpdateTasksWhenUnavailable(t *testing.T) {
 	crPrompt := "# CR Update: Bump RakitKode & Integrasi UI Job Timer\n## Daftar Pekerjaan\n1. Bump go.mod\n2. Tambahkan badge timer di app/native/pkg/ui"
 	if isGoal, _, _ := DetectGoalIntent(crPrompt); !isGoal {
 		t.Errorf("expected DetectGoalIntent to activate goal mode for structured CR Update")
+	}
+}
+
+func TestHandleGoalTurnEndStopsOnEvaluatorError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+	}))
+	defer srv.Close()
+
+	m, sid := newStressManager(t, srv.URL)
+
+	m.mu.Lock()
+	sess := m.sessions[sid]
+	sess.Goal = BuildGoalState("complete CR")
+	sess.Progress.CurrentGoal = "complete CR"
+	sess.Tasks = []TaskItem{
+		{ID: "1", Title: "Edit schedules.go", Status: TaskCompleted, Completed: true},
+	}
+	sess.Messages = []AgentMessage{
+		{Role: "user", Content: []ContentBlock{{Type: "text", Text: "complete CR"}}},
+		{Role: "assistant", Content: []ContentBlock{{Type: "text", Text: "All done"}}},
+	}
+	m.mu.Unlock()
+
+	m.handleGoalTurnEnd(context.Background(), sid)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if sess.Goal.ContinuationCount != 0 {
+		t.Fatalf("expected no continuation on evaluator error, got ContinuationCount=%d", sess.Goal.ContinuationCount)
+	}
+	if sess.Goal.Status != "achieved" {
+		t.Fatalf("expected goal status achieved when all tasks completed & evaluator errored, got %q", sess.Goal.Status)
 	}
 }

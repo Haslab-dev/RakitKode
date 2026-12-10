@@ -615,11 +615,7 @@ func (m *Manager) EvaluateGoalCompletion(ctx context.Context, sessionID string, 
 	}, nil)
 	if err != nil {
 		log.Printf("[goal:%s] evaluation LLM error: %v", sessionID, err)
-		return &GoalEvaluation{
-			Satisfied: false,
-			Blocker:   GoalBlockerNotMetYet,
-			Reason:    fmt.Sprintf("evaluator error: %v", err),
-		}, nil
+		return nil, fmt.Errorf("evaluator error: %w", err)
 	}
 
 	return ParseGoalEvaluationResponse(resp.Content)
@@ -714,12 +710,31 @@ func (m *Manager) handleGoalTurnEnd(ctx context.Context, sessionID string) {
 
 	eval, err := m.EvaluateGoalCompletion(ctx, sessionID, goal)
 	if err != nil {
-		log.Printf("[goal:%s] evaluation failed: %v", sessionID, err)
-		eval = &GoalEvaluation{
-			Satisfied: false,
-			Blocker:   GoalBlockerNotMetYet,
-			Reason:    "evaluation skipped due to error",
+		log.Printf("[goal:%s] evaluation failed (skipping continuation): %v", sessionID, err)
+		m.mu.Lock()
+		allTasksDone := len(sess.Tasks) > 0
+		for _, t := range sess.Tasks {
+			if t.Status != TaskCompleted && !t.Completed {
+				allTasksDone = false
+				break
+			}
 		}
+		if allTasksDone {
+			goal.Status = "achieved"
+			sess.Progress.CurrentGoal = ""
+		}
+		goal.UpdatedAt = time.Now()
+		m.saveSessionLocked(sessionID)
+		m.mu.Unlock()
+		m.emitAgentEvent(events.AgentGoalEvaluation, sessionID, map[string]interface{}{
+			"satisfied": allTasksDone,
+			"blocker":   "evaluator_error",
+			"reason":    err.Error(),
+			"step":      goal.ContinuationCount,
+		})
+		m.emitSessionUpdate(sessionID)
+		m.finishTurn(sessionID, "")
+		return
 	}
 	goal.LastEvaluation = eval
 	goal.UpdatedAt = time.Now()
