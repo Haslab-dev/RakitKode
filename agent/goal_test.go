@@ -441,3 +441,58 @@ func TestSetMaxSteps(t *testing.T) {
 		t.Errorf("expected 500, got %d", got)
 	}
 }
+
+func TestGoalAndPhaseOmitUpdateTasksWhenUnavailable(t *testing.T) {
+	goal := BuildGoalState("implement platform verification")
+	eval := &GoalEvaluation{
+		Satisfied:       false,
+		Blocker:         GoalBlockerNotMetYet,
+		Reason:          "tests still pending",
+		EvidenceSummary: "wrote script",
+	}
+
+	msgWithout := MakeGoalContinuationMessageWithTools(goal, eval, false)
+	withoutTool := msgWithout.Text()
+	if strings.Contains(withoutTool, "update_tasks") {
+		t.Errorf("expected goal continuation without update_tasks tool to omit update_tasks, got: %s", withoutTool)
+	}
+	msgWith := MakeGoalContinuationMessageWithTools(goal, eval, true)
+	withTool := msgWith.Text()
+	if !strings.Contains(withTool, "update_tasks") {
+		t.Errorf("expected goal continuation with update_tasks tool to mention update_tasks, got: %s", withTool)
+	}
+
+	sess := &Session{
+		ID:   "sess-no-update-tasks",
+		Goal: goal,
+		Messages: []AgentMessage{
+			{Role: "user", Content: []ContentBlock{{Type: "text", Text: "implement feature"}}},
+			{Role: "assistant", Content: []ContentBlock{{Type: "tool_use", Name: "enter_plan_mode"}}},
+		},
+	}
+	phaseWithout := buildSessionPhaseContext(sess, false)
+	if strings.Contains(phaseWithout, "update_tasks") {
+		t.Errorf("expected planning phase without update_tasks tool to omit update_tasks, got: %s", phaseWithout)
+	}
+	phaseWith := buildSessionPhaseContext(sess, true)
+	if !strings.Contains(phaseWith, "update_tasks") {
+		t.Errorf("expected planning phase with update_tasks tool to mention update_tasks, got: %s", phaseWith)
+	}
+
+	tempDir := t.TempDir()
+	bus := events.NewBus()
+	llmClient := llm.NewLLMClient(tempDir)
+	toolReg := tools.NewRegistry(search.NewSearchManager())
+	m := NewManager(llmClient, toolReg, nil, nil, nil, nil, bus, tempDir)
+	s, err := m.CreateSession("test-no-update-tasks", RoleCoding, tempDir)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	s.PinnedTools = []llm.ToolDefinition{{Function: llm.FunctionSpec{Name: "read_file"}}, {Function: llm.FunctionSpec{Name: "run_code"}}}
+	if m.isToolAvailableForSession(s, "update_tasks") {
+		t.Errorf("expected update_tasks to be unavailable when not in session PinnedTools")
+	}
+	if hasToolDef([]llm.ToolDefinition{{Function: llm.FunctionSpec{Name: "run_code"}}}, "update_tasks") {
+		t.Errorf("expected hasToolDef to return false when update_tasks is absent")
+	}
+}

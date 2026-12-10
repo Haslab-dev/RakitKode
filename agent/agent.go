@@ -1653,7 +1653,12 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 				sess.Tasks = []TaskItem{}
 				sess.Progress.ActiveTodos = nil
 				sess.Progress.CompletedSteps = nil
-				directive := fmt.Sprintf("<goal_directive>\nGOAL SET FROM CHAT: %q\nA high-level goal has been synthesized and activated for autonomous execution. You MUST immediately call update_tasks at the very start of your turn to decompose this goal into a sequential task checklist (status: 'pending', IDs: '1', '2', ...).\nThen proceed to execute the tasks systematically, updating each task to 'in_progress' with active_form while working and 'completed' once verified.\nDo not skip creating tasks.\n</goal_directive>", synthObj)
+				var directive string
+				if m.isToolAvailableForSession(sess, "update_tasks") {
+					directive = fmt.Sprintf("<goal_directive>\nGOAL SET FROM CHAT: %q\nA high-level goal has been synthesized and activated for autonomous execution. You MUST immediately call update_tasks at the very start of your turn to decompose this goal into a sequential task checklist (status: 'pending', IDs: '1', '2', ...).\nThen proceed to execute the tasks systematically, updating each task to 'in_progress' with active_form while working and 'completed' once verified.\nDo not skip creating tasks.\n</goal_directive>", synthObj)
+				} else {
+					directive = fmt.Sprintf("<goal_directive>\nGOAL SET FROM CHAT: %q\nA high-level goal has been synthesized and activated for autonomous execution. Decompose this goal into clear sequential steps in your working plan and execute them systematically until all requirements and tests pass.\n</goal_directive>", synthObj)
+				}
 				messages = append(messages, AgentMessage{
 					ID:   uuid.New().String(),
 					Role: "user",
@@ -1673,7 +1678,12 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 				sess.Tasks = []TaskItem{}
 				sess.Progress.ActiveTodos = nil
 				sess.Progress.CompletedSteps = nil
-				directive := fmt.Sprintf("<goal_directive>\nGOAL SET (Max steps: %d): %q\nA high-level goal has been defined. You MUST immediately call update_tasks at the very start of your turn to decompose this goal into a sequential task checklist (status: 'pending', IDs: '1', '2', ...).\nThen proceed to execute the tasks systematically, updating each task to 'in_progress' with active_form while working and 'completed' once verified.\nDo not skip creating tasks.\n</goal_directive>", cmd.MaxContinuations, goalText)
+				var directive string
+				if m.isToolAvailableForSession(sess, "update_tasks") {
+					directive = fmt.Sprintf("<goal_directive>\nGOAL SET (Max steps: %d): %q\nA high-level goal has been defined. You MUST immediately call update_tasks at the very start of your turn to decompose this goal into a sequential task checklist (status: 'pending', IDs: '1', '2', ...).\nThen proceed to execute the tasks systematically, updating each task to 'in_progress' with active_form while working and 'completed' once verified.\nDo not skip creating tasks.\n</goal_directive>", cmd.MaxContinuations, goalText)
+				} else {
+					directive = fmt.Sprintf("<goal_directive>\nGOAL SET (Max steps: %d): %q\nA high-level goal has been defined. Decompose this goal into clear sequential steps in your working plan and execute them systematically until all requirements and tests pass.\n</goal_directive>", cmd.MaxContinuations, goalText)
+				}
 				messages = append(messages, AgentMessage{
 					ID:   uuid.New().String(),
 					Role: "user",
@@ -1693,7 +1703,12 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 			sess.Tasks = []TaskItem{}
 			sess.Progress.ActiveTodos = nil
 			sess.Progress.CompletedSteps = nil
-			directive := fmt.Sprintf("<plan_directive>\nPLAN MODE ACTIVE for: %q\nYou are in Plan Mode. Carefully investigate the codebase, files, and architecture before making any edits. Formulate an execution plan and call update_tasks with your proposed breakdown of steps. Present the plan to the user for confirmation before altering files.\n</plan_directive>", planText)
+			var directive string
+			if m.isToolAvailableForSession(sess, "update_tasks") {
+				directive = fmt.Sprintf("<plan_directive>\nPLAN MODE ACTIVE for: %q\nYou are in Plan Mode. Carefully investigate the codebase, files, and architecture before making any edits. Formulate an execution plan and call update_tasks with your proposed breakdown of steps. Present the plan to the user for confirmation before altering files.\n</plan_directive>", planText)
+			} else {
+				directive = fmt.Sprintf("<plan_directive>\nPLAN MODE ACTIVE for: %q\nYou are in Plan Mode. Carefully investigate the codebase, files, and architecture before making any edits. Formulate an execution plan with a clear breakdown of steps. Present the plan to the user for confirmation before altering files.\n</plan_directive>", planText)
+			}
 			messages = append(messages, AgentMessage{
 				ID:   uuid.New().String(),
 				Role: "user",
@@ -1705,6 +1720,9 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 
 		case "plan-review":
 			directive := "<plan_review_directive>\nPLAN REVIEW MODE:\nCritically review the active execution plan, recent tool changes, and architecture. Identify edge cases, potential regressions, error handling needs, and testing gaps. If adjustments are necessary, call update_tasks with the updated plan.\n</plan_review_directive>"
+			if !m.isToolAvailableForSession(sess, "update_tasks") {
+				directive = "<plan_review_directive>\nPLAN REVIEW MODE:\nCritically review the active execution plan, recent tool changes, and architecture. Identify edge cases, potential regressions, error handling needs, and testing gaps. If adjustments are necessary, state the updated plan clearly.\n</plan_review_directive>"
+			}
 			messages = append(messages, AgentMessage{
 				ID:   uuid.New().String(),
 				Role: "user",
@@ -1717,6 +1735,9 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 		case "security":
 			goalOverride = "Security Audit"
 			directive := "<security_directive>\nSECURITY SCAN & AUDIT MODE:\nRun a comprehensive security inspection across the workspace. Scan for hardcoded credentials, secret leakage, injection flaws, path traversal, untrusted input, and unpatched dependencies. Call update_tasks with your audit steps, execute the checks, and provide a clear remediation report.\n</security_directive>"
+			if !m.isToolAvailableForSession(sess, "update_tasks") {
+				directive = "<security_directive>\nSECURITY SCAN & AUDIT MODE:\nRun a comprehensive security inspection across the workspace. Scan for hardcoded credentials, secret leakage, injection flaws, path traversal, untrusted input, and unpatched dependencies. Outline your audit steps, execute the checks, and provide a clear remediation report.\n</security_directive>"
+			}
 			messages = append(messages, AgentMessage{
 				ID:   uuid.New().String(),
 				Role: "user",
@@ -1911,7 +1932,12 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 			goalState := BuildGoalState(detectedObj, maxCont)
 			sess.Goal = goalState
 			goalOverride = detectedObj
-			directive := fmt.Sprintf("<goal_directive>\nAUTONOMOUS GOAL ACTIVATED (Max steps: %d): %q\nAn actionable task has been detected. You MUST call update_tasks at the start to decompose this goal into sequential tasks (status: 'pending', IDs: '1', '2', ...).\nProceed to execute and verify each task systematically until all requirements and tests pass.\nDo not skip creating tasks.\n</goal_directive>", maxCont, detectedObj)
+			var directive string
+			if m.isToolAvailableForSession(sess, "update_tasks") {
+				directive = fmt.Sprintf("<goal_directive>\nAUTONOMOUS GOAL ACTIVATED (Max steps: %d): %q\nAn actionable task has been detected. You MUST call update_tasks at the start to decompose this goal into sequential tasks (status: 'pending', IDs: '1', '2', ...).\nProceed to execute and verify each task systematically until all requirements and tests pass.\nDo not skip creating tasks.\n</goal_directive>", maxCont, detectedObj)
+			} else {
+				directive = fmt.Sprintf("<goal_directive>\nAUTONOMOUS GOAL ACTIVATED (Max steps: %d): %q\nAn actionable task has been detected. Decompose this goal into clear sequential steps in your working plan and execute and verify each step systematically until all requirements and tests pass.\n</goal_directive>", maxCont, detectedObj)
+			}
 			sess.Messages = append(sess.Messages, AgentMessage{
 				ID:   uuid.New().String(),
 				Role: "user",
@@ -2226,7 +2252,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		memCtx = m.memoryMgr.FormatPromptBudget(4000)
 	}
 	// Phase tracking line: rides in volatile tail so phase transitions never bust prefix cache.
-	phaseCtx := buildSessionPhaseContext(currentSess)
+	phaseCtx := buildSessionPhaseContext(currentSess, m.isToolAvailableForSession(currentSess, "update_tasks"))
 
 	<-routeDone
 
@@ -2527,13 +2553,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					pb.WriteString("Todos: " + strings.Join(sess.Progress.ActiveTodos, ", ") + "\n")
 				}
 			}
-			if len(sess.Progress.ActiveTodos) == 0 && len(sess.Progress.CompletedSteps) > 0 && len(sess.Tasks) == 0 {
-				pb.WriteString("(Note: All previous tasks are completed. When the user gives new instructions or next steps, call update_tasks with a fresh task breakdown to replace this checklist with the new plan.)\n")
+			if len(pb.String()) > len("## Current objective & tasks\n") {
+				volatileParts = append(volatileParts, strings.TrimRight(pb.String(), "\n"))
 			}
-			if (sess.Progress.CurrentGoal != "" || (sess.Goal != nil && sess.Goal.Status == "active")) && len(sess.Tasks) == 0 {
-				pb.WriteString("(MANDATORY: A goal is active but no tasks exist yet. You MUST call update_tasks as your first tool call to decompose this goal into a sequential task checklist.)\n")
-			}
-			volatileParts = append(volatileParts, strings.TrimRight(pb.String(), "\n"))
 		}
 		messages := []llm.LLMMessage{
 			{Role: llm.RoleSystem, Content: sysContent},
@@ -2624,6 +2646,20 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					sess.PinnedTier = turnTier
 					m.mu.Unlock()
 				}
+			}
+		}
+		// Only inject update_tasks reminders when update_tasks is actually in the
+		// active tool schema (avoids infinite verification loops in Cordis/pruned sessions).
+		if hasToolDef(toolDefs, "update_tasks") && sess != nil {
+			m.mu.RLock()
+			noActiveTodos := len(sess.Progress.ActiveTodos) == 0 && len(sess.Progress.CompletedSteps) > 0 && len(sess.Tasks) == 0
+			needsGoalTasks := (sess.Progress.CurrentGoal != "" || (sess.Goal != nil && sess.Goal.Status == "active")) && len(sess.Tasks) == 0
+			m.mu.RUnlock()
+			if noActiveTodos {
+				volatileParts = append(volatileParts, "(Note: All previous tasks are completed. When the user gives new instructions or next steps, call update_tasks with a fresh task breakdown to replace this checklist with the new plan.)")
+			}
+			if needsGoalTasks {
+				volatileParts = append(volatileParts, "(MANDATORY: A goal is active but no tasks exist yet. You MUST call update_tasks as your first tool call to decompose this goal into a sequential task checklist.)")
 			}
 		}
 		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v tier=%s)", sessionID, turnNum, len(toolDefs), jevRouted, turnTier)
@@ -3398,7 +3434,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 		if len(incompleteList) > 0 && taskPrematureReminders < 2 && !isFinalSummaryStep {
 			taskPrematureReminders++
-			reminderMsg := fmt.Sprintf("<task_completion_reminder>\nYour task checklist still has incomplete items:\n%s\nYou returned text without making tool calls, but your planned tasks are not completed yet. Continue working on the next pending task. Call update_tasks when updating task statuses. If you are blocked and need user input, explain what is blocking you.\n</task_completion_reminder>", strings.Join(incompleteList, "\n"))
+			updateHint := ""
+			if hasToolDef(toolDefs, "update_tasks") {
+				updateHint = " Call update_tasks when updating task statuses."
+			}
+			reminderMsg := fmt.Sprintf("<task_completion_reminder>\nYour task checklist still has incomplete items:\n%s\nYou returned text without making tool calls, but your planned tasks are not completed yet. Continue working on the next pending task.%s If you are blocked and need user input, explain what is blocking you.\n</task_completion_reminder>", strings.Join(incompleteList, "\n"), updateHint)
 			m.mu.Lock()
 			sess.Messages = append(sess.Messages, AgentMessage{
 				ID:   uuid.New().String(),
@@ -6520,6 +6560,22 @@ func underDir(dir, path string) bool {
 		return false
 	}
 	return rel != ".." && filepath.IsLocal(rel)
+}
+
+func hasToolDef(defs []llm.ToolDefinition, name string) bool {
+	for _, td := range defs {
+		if td.Function.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isToolAvailableForSession(sess *Session, toolName string) bool {
+	if _, ok := m.toolReg.Lookup(toolName); !ok {
+		return false
+	}
+	return m.isToolAllowedForSession(sess, toolName)
 }
 
 func (m *Manager) isToolAllowedForSession(sess *Session, toolName string) bool {

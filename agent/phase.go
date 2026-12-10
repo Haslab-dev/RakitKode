@@ -137,10 +137,14 @@ func inferSessionPhase(sess *Session) string {
 // injected next to the orchestration context so both the model and any lead
 // agent can see where the session is in its lifecycle. Empty for sessions
 // with nothing to say (no messages yet).
-func buildSessionPhaseContext(sess *Session) string {
+func buildSessionPhaseContext(sess *Session, hasUpdateTasks ...bool) string {
 	phase := inferSessionPhase(sess)
 	if phase == "" {
 		return ""
+	}
+	updateTasksAvailable := true
+	if len(hasUpdateTasks) > 0 {
+		updateTasksAvailable = hasUpdateTasks[0]
 	}
 	var sb strings.Builder
 	sb.WriteString("<session_phase>\n")
@@ -149,7 +153,11 @@ func buildSessionPhaseContext(sess *Session) string {
 	case PhaseDiscovery:
 		sb.WriteString("Explore before editing; gather the exact files and facts needed for the goal.\n")
 	case PhasePlanning:
-		sb.WriteString("Decompose the goal with update_tasks before mutating anything.\n")
+		if updateTasksAvailable {
+			sb.WriteString("Decompose the goal with update_tasks before mutating anything.\n")
+		} else {
+			sb.WriteString("Decompose the goal into clear sequential steps before mutating anything.\n")
+		}
 	case PhaseImplementation:
 		sb.WriteString("Apply the smallest correct change; keep the task checklist updated.\n")
 	case PhaseDebugging:

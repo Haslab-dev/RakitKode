@@ -474,12 +474,22 @@ Output exactly one JSON object: {"satisfied": boolean, "blocker": string, "reaso
 
 // MakeGoalContinuationMessage builds the autonomous continuation user message for the next step.
 func MakeGoalContinuationMessage(goal *GoalState, eval *GoalEvaluation) AgentMessage {
+	return MakeGoalContinuationMessageWithTools(goal, eval, true)
+}
+
+// MakeGoalContinuationMessageWithTools builds the autonomous continuation user message,
+// omitting update_tasks instructions when update_tasks is not available in the session.
+func MakeGoalContinuationMessageWithTools(goal *GoalState, eval *GoalEvaluation, hasUpdateTasks bool) AgentMessage {
 	reason := eval.Reason
 	if reason == "" {
 		reason = "Autonomous work can continue."
 	}
-	content := fmt.Sprintf("<goal_continuation>\nAutonomous goal continuation (step %d of %d):\nActive goal: %s\nEvaluator status: not satisfied. Blocker: %s. Reason: %s\nVisible evidence: %s\nContinue working systematically toward satisfying the active goal. Review outstanding tasks in update_tasks, execute the next pending step, and verify your changes before concluding. Do not ask the user unless genuinely blocked.\n</goal_continuation>",
-		goal.ContinuationCount+1, goal.MaxContinuations, goal.Objective, eval.Blocker, reason, eval.EvidenceSummary)
+	taskHint := "Review outstanding tasks in update_tasks, execute the next pending step,"
+	if !hasUpdateTasks {
+		taskHint = "Execute the next pending step"
+	}
+	content := fmt.Sprintf("<goal_continuation>\nAutonomous goal continuation (step %d of %d):\nActive goal: %s\nEvaluator status: not satisfied. Blocker: %s. Reason: %s\nVisible evidence: %s\nContinue working systematically toward satisfying the active goal. %s and verify your changes before concluding. Do not ask the user unless genuinely blocked.\n</goal_continuation>",
+		goal.ContinuationCount+1, goal.MaxContinuations, goal.Objective, eval.Blocker, reason, eval.EvidenceSummary, taskHint)
 
 	return AgentMessage{
 		ID:   "goal-cont-" + uuid.New().String()[:8],
@@ -734,7 +744,7 @@ func (m *Manager) handleGoalTurnEnd(ctx context.Context, sessionID string) {
 
 	if ShouldContinueGoal(goal, eval) {
 		goal.ContinuationCount++
-		contMsg := MakeGoalContinuationMessage(goal, eval)
+		contMsg := MakeGoalContinuationMessageWithTools(goal, eval, m.isToolAvailableForSession(sess, "update_tasks"))
 		sess.Messages = append(sess.Messages, contMsg)
 		m.saveSessionLocked(sessionID)
 		m.mu.Unlock()
