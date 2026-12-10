@@ -778,9 +778,10 @@ func backgroundShellTool(r *Registry) ToolSpec {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "Shell command to run in the background (e.g. 'npm run dev', 'vite', 'cargo build', 'go test ./...')"},
-				"cwd":     map[string]any{"type": "string", "description": "Working directory (defaults to workspace root)"},
-				"label":   map[string]any{"type": "string", "description": "Optional friendly label (e.g. 'Vite Dev Server')"},
+				"command":                      map[string]any{"type": "string", "description": "Shell command to run in the background (e.g. 'npm run dev', 'vite', 'cargo build', 'go test ./...')"},
+				"cwd":                          map[string]any{"type": "string", "description": "Working directory (defaults to workspace root)"},
+				"label":                        map[string]any{"type": "string", "description": "Optional friendly label (e.g. 'Vite Dev Server')"},
+				"notification_timeout_seconds": map[string]any{"type": "integer", "description": "Optional seconds to wait before sending a wake-up check if still running (cancelled early if the task finishes sooner)."},
 			},
 			"required": []string{"command"},
 		},
@@ -796,20 +797,27 @@ func backgroundShellTool(r *Registry) ToolSpec {
 			if cwd == "" {
 				cwd = defaultCwd(ctx)
 			}
+			bridge := SessionBridgeFrom(ctx)
 			sessionID := ""
-			if bridge := SessionBridgeFrom(ctx); bridge != nil {
+			if bridge != nil {
 				sessionID = bridge.SessionID()
 			}
 			task, err := r.StartBackgroundCommand(sessionID, command, cwd)
 			if err != nil {
 				return nil, err
 			}
-			return toolResult(map[string]any{
+			res := map[string]any{
 				"task_id": task.ID,
 				"command": task.Command,
 				"status":  string(task.Status),
 				"message": "Background task started and pinned to floating task bar. User can monitor logs or open a shell in the right sidebar. Use schedule to schedule a follow-up check after X seconds if needed.",
-			}), nil
+			}
+			notifSec := argInt(args, "notification_timeout_seconds", 0)
+			if schedID := scheduleBackgroundNotification(bridge, command, task.ID, notifSec); schedID != "" {
+				res["schedule_id"] = schedID
+				res["notification_timeout_seconds"] = notifSec
+			}
+			return toolResult(res), nil
 		},
 	}
 }

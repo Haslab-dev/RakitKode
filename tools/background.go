@@ -361,6 +361,28 @@ func (r *Registry) GetTask(taskID string) (*BackgroundTask, bool) {
 	return &snap, true
 }
 
+// TaskDoneChannel returns a channel that closes when the task reaches a terminal
+// state, or (nil, false) if the task is unknown or has no live completion channel.
+func (r *Registry) TaskDoneChannel(taskID string) (<-chan struct{}, bool) {
+	r.bg.mu.Lock()
+	defer r.bg.mu.Unlock()
+	t, ok := r.bg.tasks[taskID]
+	if !ok || t == nil || t.done == nil {
+		return nil, false
+	}
+	return t.done, true
+}
+
+// MarkTaskNotified suppresses the automatic <task-notification> for a task
+// whose result was already returned synchronously (e.g., via bash wait_ms).
+func (r *Registry) MarkTaskNotified(taskID string) {
+	r.bg.mu.Lock()
+	defer r.bg.mu.Unlock()
+	if t, ok := r.bg.tasks[taskID]; ok && t != nil {
+		t.notified = true
+	}
+}
+
 // WaitTask blocks until the task reaches a terminal state or the timeout
 // elapses. timeout <= 0 waits indefinitely (bounded by ctx).
 func (r *Registry) WaitTask(ctx context.Context, taskID string, timeout time.Duration) (*BackgroundTask, bool) {

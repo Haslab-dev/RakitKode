@@ -3,6 +3,11 @@ package agent
 import (
 	"testing"
 	"time"
+
+	"github.com/Haslab-dev/RakitKode/events"
+	"github.com/Haslab-dev/RakitKode/llm"
+	"github.com/Haslab-dev/RakitKode/search"
+	"github.com/Haslab-dev/RakitKode/tools"
 )
 
 func TestNextCronTime(t *testing.T) {
@@ -34,5 +39,53 @@ func TestNextCronTimeInvalid(t *testing.T) {
 	}
 	if _, err := nextCronTime("* * *", time.Now()); err == nil {
 		t.Fatal("expected error for wrong field count")
+	}
+}
+
+func TestScheduleEarlyWakeOnTaskCompletion(t *testing.T) {
+	tempDir := t.TempDir()
+	bus := events.NewBus()
+	llmClient := llm.NewLLMClient(tempDir)
+	toolReg := tools.NewRegistry(search.NewSearchManager())
+	m := NewManager(llmClient, toolReg, nil, nil, nil, nil, bus, tempDir)
+	sess, err := m.CreateSession("test-early-wake", RoleCoding, tempDir)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+
+	task, err := toolReg.StartBackgroundCommand(sess.ID, "sleep 0.15 && printf done", tempDir)
+	if err != nil {
+		t.Fatalf("StartBackgroundCommand failed: %v", err)
+	}
+
+	schedUpdateCh := make(chan events.Event, 8)
+	unsub := bus.Subscribe(events.AgentScheduleUpdate, func(ev events.Event) {
+		if ev.Data["session_id"] == sess.ID {
+			select {
+			case schedUpdateCh <- ev:
+			default:
+			}
+		}
+	})
+	defer unsub()
+
+	schedID, err := (&sessionBridge{m: m, sessionID: sess.ID}).ScheduleTimer(60*time.Second, "", "check build", task.ID)
+	if err != nil {
+		t.Fatalf("ScheduleTimer failed: %v", err)
+	}
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-schedUpdateCh:
+			if ev.Data["id"] == schedID && ev.Data["status"] == "fired" {
+				if early, _ := ev.Data["early"].(bool); !early {
+					t.Fatalf("expected early=true on schedule fired event, got %v", ev.Data)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("expected 60s schedule %s to wake early when task %s completed", schedID, task.ID)
+		}
 	}
 }

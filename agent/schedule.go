@@ -96,6 +96,13 @@ func (m *Manager) armSchedule(item *AgentSchedule) {
 	}
 	item.NextRun = next
 
+	var doneCh <-chan struct{}
+	if item.CronExpr == "" && item.TaskID != "" && m.toolReg != nil {
+		if ch, ok := m.toolReg.TaskDoneChannel(item.TaskID); ok {
+			doneCh = ch
+		}
+	}
+
 	go func() {
 		defer cancel()
 		for {
@@ -103,16 +110,27 @@ func (m *Manager) armSchedule(item *AgentSchedule) {
 			if wait < 0 {
 				wait = 0
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
+			earlyDone := false
+			if item.CronExpr == "" && doneCh != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-doneCh:
+					earlyDone = true
+				case <-time.After(wait):
+				}
+			} else {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
 			}
 			if !item.Active {
 				return
 			}
 
-			m.fireSchedule(item)
+			m.fireSchedule(item, earlyDone)
 
 			if item.CronExpr == "" {
 				m.schedulesMu.Lock()
@@ -125,6 +143,7 @@ func (m *Manager) armSchedule(item *AgentSchedule) {
 					"status":     "fired",
 					"prompt":     item.Prompt,
 					"task_id":    item.TaskID,
+					"early":      earlyDone,
 					"active":     false,
 				})
 				return
@@ -162,8 +181,12 @@ func (m *Manager) armSchedule(item *AgentSchedule) {
 }
 
 // fireSchedule wakes the owning session with the scheduled prompt.
-func (m *Manager) fireSchedule(item *AgentSchedule) {
-	wakeUpMsg := fmt.Sprintf("<schedule_notification>\n[Scheduled task]: %s\n</schedule_notification>", item.Prompt)
+func (m *Manager) fireSchedule(item *AgentSchedule, earlyDone bool) {
+	header := "[Scheduled task]"
+	if earlyDone {
+		header = "[Scheduled task completed early — timer cancelled]"
+	}
+	wakeUpMsg := fmt.Sprintf("<schedule_notification>\n%s: %s\n</schedule_notification>", header, item.Prompt)
 	targetTaskID := item.TaskID
 	if targetTaskID == "" {
 		for _, t := range m.toolReg.ListTasks("") {
@@ -176,6 +199,9 @@ func (m *Manager) fireSchedule(item *AgentSchedule) {
 	if targetTaskID != "" {
 		if t, ok := m.toolReg.GetTask(targetTaskID); ok {
 			wakeUpMsg += fmt.Sprintf("\n<background_task_status task_id=%q command=%q status=%q exit_code=%d>\nLast Output:\n%s\n</background_task_status>", t.ID, t.Command, t.Status, t.ExitCode, t.OutputTail)
+			if t.Status == "running" {
+				wakeUpMsg += "\n(Task is still running. Check logs with task_output, stop it with task_stop, or call schedule with duration_seconds to extend waiting.)"
+			}
 		}
 	}
 	_ = m.SendMessage(context.Background(), item.SessionID, wakeUpMsg, nil)

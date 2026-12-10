@@ -688,6 +688,18 @@ func writeTool() ToolSpec {
 
 // edit — moved to edit.go (exact string replacement with match ladder).
 
+func scheduleBackgroundNotification(bridge SessionBridge, command, taskID string, notifSec int) string {
+	if bridge == nil || notifSec <= 0 || taskID == "" {
+		return ""
+	}
+	prompt := fmt.Sprintf("Check background task %s (%s) status with task_output; extend with schedule if still running.", taskID, command)
+	schedID, err := bridge.ScheduleTimer(time.Duration(notifSec)*time.Second, "", prompt, taskID)
+	if err != nil {
+		return ""
+	}
+	return schedID
+}
+
 // bash — run a workspace shell command.
 func bashTool(r *Registry) ToolSpec {
 	return ToolSpec{
@@ -695,14 +707,17 @@ func bashTool(r *Registry) ToolSpec {
 		Cost: "high",
 		Description: "Run a shell command in the workspace and capture stdout/stderr/exit code. " +
 			"For long-running commands (dev servers, watchers, builds, test suites), pass run_in_background: true " +
-			"to detach immediately and keep working — then read output with task_output or stop it with task_stop.",
+			"or wait_ms (e.g. 5000) with notification_timeout_seconds (e.g. 60 or 300) so it detaches automatically if still running " +
+			"and wakes you when it finishes or when the notification timeout expires.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"command":           map[string]any{"type": "string", "description": "Shell command to run"},
-				"cwd":               map[string]any{"type": "string", "description": "Working directory (defaults to workspace root)"},
-				"timeout":           map[string]any{"type": "integer", "description": "Foreground timeout in seconds (default 45)"},
-				"run_in_background": map[string]any{"type": "boolean", "description": "Detach the command and return a task_id immediately (recommended for servers/watchers/long builds)"},
+				"command":                      map[string]any{"type": "string", "description": "Shell command to run"},
+				"cwd":                          map[string]any{"type": "string", "description": "Working directory (defaults to workspace root)"},
+				"timeout":                      map[string]any{"type": "integer", "description": "Foreground timeout in seconds (default 45)"},
+				"run_in_background":            map[string]any{"type": "boolean", "description": "Detach the command and return a task_id immediately (recommended for servers/watchers/long builds)"},
+				"wait_ms":                      map[string]any{"type": "integer", "description": "Milliseconds to wait synchronously before detaching into background (e.g. 5000-10000). Returns completed output if finished in time, or detaches with task_id if still running."},
+				"notification_timeout_seconds": map[string]any{"type": "integer", "description": "Optional seconds after detaching to send a wake-up check if still running (cancelled early if the task finishes sooner)."},
 			},
 			"required": []string{"command"},
 		},
@@ -712,11 +727,15 @@ func bashTool(r *Registry) ToolSpec {
 			if command == "" {
 				return nil, fmt.Errorf("command is required")
 			}
+			bridge := SessionBridgeFrom(ctx)
+			sessionID := ""
+			if bridge != nil {
+				sessionID = bridge.SessionID()
+			}
+			notifSec := argInt(args, "notification_timeout_seconds", 0)
+			waitMs := argInt(args, "wait_ms", 0)
+
 			if argBool(args, "run_in_background", false) {
-				sessionID := ""
-				if bridge := SessionBridgeFrom(ctx); bridge != nil {
-					sessionID = bridge.SessionID()
-				}
 				if cwd == "" {
 					cwd = defaultCwd(ctx)
 				}
@@ -724,12 +743,52 @@ func bashTool(r *Registry) ToolSpec {
 				if err != nil {
 					return nil, err
 				}
-				return toolResult(map[string]any{
+				res := map[string]any{
 					"task_id": task.ID,
 					"status":  string(task.Status),
 					"command": task.Command,
 					"message": "Command detached in background. It keeps running across turns; poll with task_output (block: true to wait), stop with task_stop. Its completion will be announced automatically.",
-				}), nil
+				}
+				if schedID := scheduleBackgroundNotification(bridge, command, task.ID, notifSec); schedID != "" {
+					res["schedule_id"] = schedID
+					res["notification_timeout_seconds"] = notifSec
+				}
+				return toolResult(res), nil
+			}
+
+			if waitMs > 0 {
+				if cwd == "" {
+					cwd = defaultCwd(ctx)
+				}
+				task, err := r.StartBackgroundCommand(sessionID, command, cwd)
+				if err != nil {
+					return nil, err
+				}
+				snap, _ := r.WaitTask(ctx, task.ID, time.Duration(waitMs)*time.Millisecond)
+				if snap != nil && snap.Status != TaskRunning {
+					r.MarkTaskNotified(task.ID)
+					return toolResult(map[string]any{
+						"stdout":    snap.OutputTail,
+						"stderr":    "",
+						"exit_code": snap.ExitCode,
+						"task_id":   snap.ID,
+						"status":    string(snap.Status),
+					}), nil
+				}
+				res := map[string]any{
+					"task_id": task.ID,
+					"status":  string(TaskRunning),
+					"command": task.Command,
+					"message": fmt.Sprintf("Command still running after %dms; detached in background. Use task_output to check logs, schedule to wait longer, or task_stop to cancel.", waitMs),
+				}
+				if snap != nil && snap.OutputTail != "" {
+					res["output_tail"] = snap.OutputTail
+				}
+				if schedID := scheduleBackgroundNotification(bridge, command, task.ID, notifSec); schedID != "" {
+					res["schedule_id"] = schedID
+					res["notification_timeout_seconds"] = notifSec
+				}
+				return toolResult(res), nil
 			}
 			timeoutSec := argInt(args, "timeout", 45)
 			if timeoutSec <= 0 {

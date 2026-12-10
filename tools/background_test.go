@@ -84,6 +84,50 @@ func TestTaskOutputTool(t *testing.T) {
 	}
 }
 
+func TestBashWaitMsAndNotificationTimeout(t *testing.T) {
+	r := NewRegistry(nil)
+	r.Register(bashTool(r))
+
+	// Fast command finishes within wait_ms synchronously and suppresses duplicate notification.
+	fastRes, err := r.Execute(context.Background(), "bash", `{"command":"printf fast-ok","wait_ms":2000}`)
+	if err != nil {
+		t.Fatalf("fast bash execute: %v", err)
+	}
+	fm := fastRes.(map[string]any)
+	if fm["status"] != string(TaskCompleted) {
+		t.Fatalf("expected completed status, got %v", fm["status"])
+	}
+	if !contains(fm["stdout"].(string), "fast-ok") {
+		t.Fatalf("expected fast-ok in stdout, got %v", fm["stdout"])
+	}
+	if notes := r.DrainTaskNotifications(""); len(notes) != 0 {
+		t.Fatalf("expected no duplicate notification for fast wait_ms completion, got %d", len(notes))
+	}
+
+	// Slow command exceeds wait_ms, detaches into background, and returns task_id + running status.
+	slowRes, err := r.Execute(context.Background(), "bash", `{"command":"sleep 0.5 && printf slow-ok","wait_ms":50}`)
+	if err != nil {
+		t.Fatalf("slow bash execute: %v", err)
+	}
+	sm := slowRes.(map[string]any)
+	if sm["status"] != string(TaskRunning) {
+		t.Fatalf("expected running status after wait_ms, got %v", sm["status"])
+	}
+	tid, _ := sm["task_id"].(string)
+	if tid == "" {
+		t.Fatalf("expected task_id when detached, got %v", sm)
+	}
+	doneCh, ok := r.TaskDoneChannel(tid)
+	if !ok || doneCh == nil {
+		t.Fatalf("expected live TaskDoneChannel for %s", tid)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for slow background task %s", tid)
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexOf(s, sub) >= 0)
 }
