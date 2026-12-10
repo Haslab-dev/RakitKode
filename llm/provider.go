@@ -1932,6 +1932,10 @@ func (c *LLMClient) ChatWithProviderStream(
 	if os.Getenv("RAKIT_DEBUG") != "" {
 		log.Printf("[cache] provider=%s model=%s tools=%d msgs=%d prefix=%s",
 			targetProviderID, model, len(tools), len(messages), PrefixFingerprint(messages, tools))
+		if et, hasET := reqBody["enable_thinking"]; hasET || reqBody["thinking_budget"] != nil || reqBody["reasoning_effort"] != nil {
+			log.Printf("[reasoning-wire] provider=%s model=%s effort=%q norm=%q enable_thinking=%v thinking_budget=%v reasoning_effort=%v",
+				targetProviderID, model, reasoningEffort, normEffort, et, reqBody["thinking_budget"], reqBody["reasoning_effort"])
+		}
 	}
 
 	reqCtx := ctx

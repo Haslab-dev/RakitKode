@@ -123,6 +123,7 @@ type Session struct {
 	Folder          string          `json:"folder"`
 	ProjectName     string          `json:"project_name,omitempty"`
 	Model           string          `json:"model,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 	AllowBash       bool            `json:"allow_bash,omitempty"`
 	ReadOnly        bool            `json:"read_only,omitempty"`
 	Tools           []string        `json:"tools,omitempty"`
@@ -148,11 +149,11 @@ type Session struct {
 	// Interrupted marks a turn recovered from the journal after a crash/quit.
 	Interrupted bool `json:"interrupted,omitempty"`
 	// SessionAllow holds "always allow" rules added during this session.
-	SessionAllow     []permission.Rule   `json:"permission_allow,omitempty"`
-	PendingTools     []ContentBlock      `json:"pending_tools,omitempty"`
-	PendingQuestions []tools.AskQuestion `json:"pending_questions,omitempty"`
+	SessionAllow          []permission.Rule    `json:"permission_allow,omitempty"`
+	PendingTools          []ContentBlock       `json:"pending_tools,omitempty"`
+	PendingQuestions      []tools.AskQuestion  `json:"pending_questions,omitempty"`
 	Dialect               string               `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
-	PinnedTools           []llm.ToolDefinition `json:"-"` // sticky per-session tools for KV-cache prefix stability
+	PinnedTools           []llm.ToolDefinition `json:"-"`                 // sticky per-session tools for KV-cache prefix stability
 	PinnedTier            string               `json:"-"`
 	LastPrefixFingerprint string               `json:"-"`
 	// ContextTokens is the provider-reported prompt size of the last request
@@ -201,7 +202,7 @@ type Manager struct {
 	// turn's metrics into the session *before* the session flips to idle.
 	// Without this, a consumer polling on idle (the TUI's /cost) could read
 	// telemetry that had not been recorded yet.
-	turnTelemetry map[string]*turnTelemetryAccumulator
+	turnTelemetry   map[string]*turnTelemetryAccumulator
 	thrashMu        sync.Mutex
 	thrashStates    map[string]*thrashState // session id -> thrash-alarm state
 	steerChannels   map[string]chan string  // session id -> channel for mid-turn user steering prompts
@@ -1024,6 +1025,33 @@ func (m *Manager) SetSessionModel(sessionID, model string) error {
 	sess.UpdatedAt = time.Now()
 	m.scheduleSave()
 	return nil
+}
+
+// SetSessionReasoningEffort pins the reasoning effort for one session's
+// subsequent turns without mutating the shared LLMClient global state.
+func (m *Manager) SetSessionReasoningEffort(sessionID, effort string) error {
+	effort = strings.TrimSpace(effort)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok {
+		return fmt.Errorf("no session %s", sessionID)
+	}
+	sess.ReasoningEffort = effort
+	sess.UpdatedAt = time.Now()
+	m.scheduleSave()
+	return nil
+}
+
+// GetSessionTelemetry returns a snapshot of the session's turn telemetry.
+func (m *Manager) GetSessionTelemetry(sessionID string) (TelemetrySnapshot, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok || sess.Telemetry == nil {
+		return TelemetrySnapshot{EffortCounts: map[string]int{}, TierCounts: map[string]int{}}, false
+	}
+	return sess.Telemetry.Snapshot(), true
 }
 
 // resolveSessionFolder normalizes a requested folder to an absolute path.
@@ -2367,6 +2395,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if sess.Model == "" && m.llmClient != nil {
 			sess.Model = m.llmClient.GetConfig().Model
 		}
+		sessReasoningEffort := strings.TrimSpace(sess.ReasoningEffort)
 
 		// Build LLM messages payload from block-based messages, with proper
 		// tool_call_id correlation (the old loop dropped the ID on tool
@@ -2411,6 +2440,19 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		var volatileParts []string
 		if phaseCtx != "" {
 			volatileParts = append(volatileParts, phaseCtx)
+		}
+		effForConciseness := llm.ReasoningEffortOverrideFrom(ctx)
+		if effForConciseness == "" {
+			effForConciseness = sessReasoningEffort
+		}
+		if effForConciseness == "" && m.llmClient != nil {
+			effForConciseness = m.llmClient.ActiveReasoningEffort()
+		}
+		if strings.EqualFold(effForConciseness, llm.EffortOff) || strings.EqualFold(effForConciseness, "none") {
+			lowerModel := strings.ToLower(turnModel)
+			if strings.Contains(lowerModel, "inadigital-pro") || strings.Contains(lowerModel, "glm-5.3-flash") {
+				volatileParts = append(volatileParts, "Be concise: keep final response under ~400 words unless asked for full detail.")
+			}
 		}
 		if isFinalSummaryStep {
 			volatileParts = append(volatileParts, maxStepsPrompt)
@@ -2650,10 +2692,16 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		var toolCallOrder []int
 
 		llmCtx := llm.WithSessionID(stepCtx, sessionID)
+		// Per-session reasoning effort takes precedence over the global LLMClient
+		// default so concurrent tabs/sessions never overwrite each other.
+		// An explicit context override from the caller still wins if set.
+		if llm.ReasoningEffortOverrideFrom(llmCtx) == "" && sessReasoningEffort != "" {
+			llmCtx = llm.WithReasoningEffortOverride(llmCtx, sessReasoningEffort)
+		}
 		if m.llmClient != nil && m.llmClient.SupportsDefaultEffortCap(turnModel) {
 			if turnTier == "fast" {
 				llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortOff)
-			} else if m.llmClient.ActiveReasoningEffort() == "" {
+			} else if llm.ReasoningEffortOverrideFrom(llmCtx) == "" && m.llmClient.ActiveReasoningEffort() == "" {
 				if turnPlanMode || turnHasGoal {
 					llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortMedium)
 				} else if os.Getenv("RAKIT_DEFAULT_REASONING_EFFORT") != "unset" {

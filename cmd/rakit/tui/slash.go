@@ -720,10 +720,47 @@ func actionContext(m *Model) ([]string, tea.Cmd) {
 		out = append(out, fmt.Sprintf("    %-20s %s", "Prefix Hit Rate", cacheGreenStyle.Render(fmt.Sprintf("%.1f%%", m.cacheHit*100))))
 	}
 	out = append(out, "")
+	out = append(out, renderTelemetrySummaryLines(m.telemetry)...)
 
 	// Compaction thresholds / watermarks note
 	out = append(out, statusStyle.Render("  Watermarks: Tier 1 Snip (truncate oversized tool logs) · Tier 2 Prune (clear older thinking) · Tier 3 Compact (summary)"))
 	return out, nil
+}
+
+// renderTelemetrySummaryLines renders the compact TelemetrySummary digest shown
+// by /context: the fast-vs-reasoning tier mix, cumulative prefix cache busts,
+// and the HTTP 400 count. It stays silent until the session has completed at
+// least one turn so early sessions keep /context focused on allocation only.
+func renderTelemetrySummaryLines(t agent.TelemetrySnapshot) []string {
+	if t.Turns == 0 {
+		return nil
+	}
+	out := []string{toolNameStyle.Render("  TELEMETRY SUMMARY (session accumulated)")}
+
+	tier := fmt.Sprintf("fast %d vs reasoning %d", t.FastTurns, t.ReasoningTurns)
+	if t.Escalations > 0 {
+		tier += fmt.Sprintf(" (%d escalated)", t.Escalations)
+	}
+	out = append(out, fmt.Sprintf("    %-20s %s across %d turn(s)", "Tier Mix", tier, t.Turns))
+
+	bustStyle := cacheGreenStyle
+	bustLabel := "clean"
+	if t.CacheBusts > 0 {
+		bustStyle = cacheGoldStyle
+		bustLabel = "busted"
+	}
+	out = append(out, fmt.Sprintf("    %-20s %s on %d turn(s) · %s", "Cache Busts",
+		bustStyle.Render(fmt.Sprintf("%d", t.CacheBusts)), t.BustyTurns, bustLabel))
+
+	if t.HTTP400Count > 0 {
+		out = append(out, fmt.Sprintf("    %-20s %s", "HTTP 400",
+			errorStyle.Render(fmt.Sprintf("%d (tool-loop invariant violated)", t.HTTP400Count))))
+	} else {
+		out = append(out, fmt.Sprintf("    %-20s %s", "HTTP 400",
+			toolDotOKStyle.Render("0 · tool-loop invariant held")))
+	}
+	out = append(out, "")
+	return out
 }
 
 // actionCost renders session token metrics and estimated cost breakdown with cache economics.

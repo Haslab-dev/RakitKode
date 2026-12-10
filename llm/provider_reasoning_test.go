@@ -365,3 +365,25 @@ func TestFindFastModelForDeepSeekAndGLM(t *testing.T) {
 		}
 	}
 }
+
+func TestFindFastModelForInadigitalPro(t *testing.T) {
+	c := NewLLMClient(t.TempDir())
+	c.profiles = []ProviderProfile{
+		{
+			ID:             "kantor",
+			Name:           "Kantor",
+			BaseURL:        "https://kantor.example.com/v1",
+			Enabled:        true,
+			SelectedModels: []string{"inadigital-pro"},
+		},
+		{
+			ID:              "other",
+			Name:            "Other",
+			Enabled:         true,
+			AvailableModels: []string{"qwen3-coder-flash"},
+		},
+	}
+	if got := c.FindFastModelFor("inadigital-pro"); got != "inadigital-flash" {
+		t.Fatalf("FindFastModelFor(inadigital-pro) = %q, want inadigital-flash", got)
+	}
+}

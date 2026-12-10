@@ -416,6 +416,9 @@ func (c *LLMClient) FindFastModelFor(parentModel string) string {
 	if IsFastModel(parentModel) {
 		return parentModel
 	}
+	if strings.HasPrefix(strings.ToLower(stripVendorAndTag(parentModel)), "inadigital-") {
+		return "inadigital-flash"
+	}
 	fam := modelFamily(parentModel)
 	if fam == "openai" && strings.Contains(strings.ToLower(parentModel), "anthropic") {
 		fam = "anthropic"
