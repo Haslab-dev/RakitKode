@@ -659,12 +659,14 @@ func (lde *LocalDecisionEngine) AssessToolSafety(toolName string, args map[strin
 		if cmd == "" {
 			cmd, _ = args["cmd"].(string)
 		}
-		lowerCmd := strings.ToLower(cmd)
+		// Normalize whitespace so double spaces or tabs cannot bypass safety patterns.
+		lowerCmd := strings.Join(strings.Fields(strings.ToLower(cmd)), " ")
 
 		// Critical risk: destructive system commands
 		criticalPatterns := []string{
-			"rm -rf /", "rm -rf ~", "mkfs", "dd if=", ":(){ :|:& };:",
+			"rm -rf /", "rm -rf ~", "rm -rf $home", "mkfs", "dd if=", ":(){ :|:& };:",
 			"> /dev/sda", "chmod -r 777 /", "shutdown", "reboot",
+			"find . -delete", "find / -delete", "git clean -fdx",
 		}
 		for _, cp := range criticalPatterns {
 			if strings.Contains(lowerCmd, cp) {
@@ -681,7 +683,18 @@ func (lde *LocalDecisionEngine) AssessToolSafety(toolName string, args map[strin
 		// High risk: git push/force, package publication, secret printing
 		highPatterns := []string{
 			"git push", "git reset --hard", "npm publish", "cargo publish",
-			"cat ~/.ssh", "cat ~/.aws", "env ", "printenv", "curl -x post",
+			"~/.ssh", "~/.aws", "~/.netrc", "env ", "printenv",
+			"curl -x post", "curl --request post", "--force",
+		}
+		isGitForcePush := strings.Contains(lowerCmd, "git ") && strings.Contains(lowerCmd, " push")
+		if isGitForcePush {
+			return SafetyAssessment{
+				ToolName:           toolName,
+				Risk:               RiskHigh,
+				AutoApproveAllowed: false,
+				RequiresConfirm:    true,
+				Reason:             fmt.Sprintf("Potentially impactful git push operation detected: %q", cmd),
+			}
 		}
 		for _, hp := range highPatterns {
 			if strings.Contains(lowerCmd, hp) {
@@ -768,7 +781,8 @@ func isSensitivePath(p string) bool {
 	lower := strings.ToLower(p)
 	sensitive := []string{
 		".env", "id_rsa", "id_ed25519", "credentials", ".git/config",
-		"secrets", "token", ".npmrc", ".pypirc",
+		"secrets", "token", ".npmrc", ".pypirc", ".aws/", ".ssh/", ".netrc",
+		".pem", ".key",
 	}
 	for _, s := range sensitive {
 		if strings.Contains(lower, s) {

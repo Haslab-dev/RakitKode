@@ -30,7 +30,7 @@ func TestDecisionsFileAdapter_ConfigLifecycle(t *testing.T) {
 		t.Error("expected Jev to be disabled by default (pandu-micro is default model)")
 	}
 
-	// Reconfigure to Enable Jev
+	// Reconfigure with EnableJev: true -> cloud Jev stays permanently disabled (local_only)
 	newCfg := DecisionConfig{
 		EnableJev:           true,
 		Mode:                ModeCascade,
@@ -41,14 +41,14 @@ func TestDecisionsFileAdapter_ConfigLifecycle(t *testing.T) {
 		t.Fatalf("configure failed: %v", err)
 	}
 
-	// Verify persistence on disk
+	// Verify persistence on disk stays local_only
 	adapter2 := NewDecisionsFileAdapter(configPath, router)
 	status2 := adapter2.GetStatus()
-	if !status2.JevEnabled {
-		t.Error("expected Jev to be enabled after reload")
+	if status2.JevEnabled {
+		t.Error("expected Jev cloud to remain disabled after reload")
 	}
-	if status2.Mode != ModeCascade {
-		t.Errorf("expected mode cascade after reload, got %s", status2.Mode)
+	if status2.Mode != ModeLocalOnly {
+		t.Errorf("expected mode local_only after reload, got %s", status2.Mode)
 	}
 }
 
@@ -195,31 +195,28 @@ func TestPanduMicro_ConfigToggleJevLifecycle(t *testing.T) {
 		t.Fatalf("expected initial state Jev disabled and LocalOnly, got %+v", st1)
 	}
 
-	// Step 2: Toggle Jev on -> auto cascade mode
+	// Step 2: Attempt to toggle Jev on -> remains local_only (Jev cloud removed)
 	err = adapter.Configure(DecisionConfig{
 		EnableJev: true,
 		JevAPIKey: "sk-jev-test",
 	})
 	if err != nil {
-		t.Fatalf("failed to enable Jev: %v", err)
+		t.Fatalf("failed to configure decisions: %v", err)
 	}
 
 	st2 := adapter.GetStatus()
-	if !st2.JevEnabled {
-		t.Error("expected Jev to be enabled after Configure(EnableJev: true)")
+	if st2.JevEnabled {
+		t.Error("expected Jev cloud to stay disabled after Configure(EnableJev: true)")
 	}
-	if st2.Mode != ModeCascade {
-		t.Errorf("expected mode to auto-switch to %q, got %q", ModeCascade, st2.Mode)
-	}
-	if router.GetAPIKey() != "sk-jev-test" {
-		t.Errorf("expected router API key to sync, got %q", router.GetAPIKey())
+	if st2.Mode != ModeLocalOnly {
+		t.Errorf("expected mode to stay %q, got %q", ModeLocalOnly, st2.Mode)
 	}
 
-	// Step 3: Reload from disk -> verify persisted cascade configuration
+	// Step 3: Reload from disk -> verify persisted local-only configuration
 	adapterReloaded := NewDecisionsFileAdapter(configPath, router)
 	stReloaded := adapterReloaded.GetStatus()
-	if !stReloaded.JevEnabled || stReloaded.Mode != ModeCascade {
-		t.Errorf("expected persisted cascade config upon reload, got %+v", stReloaded)
+	if stReloaded.JevEnabled || stReloaded.Mode != ModeLocalOnly {
+		t.Errorf("expected persisted local_only config upon reload, got %+v", stReloaded)
 	}
 
 	// Step 4: Toggle Jev off -> auto local-only mode
@@ -243,6 +240,20 @@ func TestPanduMicro_ConfigToggleJevLifecycle(t *testing.T) {
 	stReloaded2 := adapterReloaded2.GetStatus()
 	if stReloaded2.JevEnabled || stReloaded2.Mode != ModeLocalOnly {
 		t.Errorf("expected persisted local-only config upon reload, got %+v", stReloaded2)
+	}
+}
+
+func TestSafetyGuardrailsNormalizeWhitespaceAndSensitivePaths(t *testing.T) {
+	adapter := NewDecisionsFileAdapter("", nil)
+
+	if got := adapter.AssessToolSafety("bash", map[string]any{"command": "git  -C repo  push origin main"}); !got.RequiresConfirm || got.AutoApproveAllowed {
+		t.Fatalf("expected git push with extra spaces/-C to require confirm, got %+v", got)
+	}
+	if got := adapter.AssessToolSafety("bash", map[string]any{"command": "find  .  -delete"}); got.Risk != RiskCritical || got.AutoApproveAllowed {
+		t.Fatalf("expected find . -delete to be critical risk, got %+v", got)
+	}
+	if got := adapter.AssessToolSafety("edit", map[string]any{"path": "/Users/test/.aws/credentials"}); !got.RequiresConfirm || got.Risk != RiskHigh {
+		t.Fatalf("expected .aws/credentials edit to require confirm, got %+v", got)
 	}
 }
 

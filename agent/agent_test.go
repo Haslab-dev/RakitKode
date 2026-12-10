@@ -951,20 +951,20 @@ func TestManager_PanduMicroDefaultsAndJevToggle(t *testing.T) {
 		t.Errorf("expected decision source 'pandu-micro', got %q", roleDec.Source)
 	}
 
-	// 3. Configure to enable Jev -> auto cascade mode
+	// 3. Configure with EnableJev: true -> cloud Jev stays disabled (local_only)
 	err = adapter.Configure(decisions.DecisionConfig{
 		EnableJev: true,
 		JevAPIKey: "sk-jev-test",
 	})
 	if err != nil {
-		t.Fatalf("failed to configure Jev: %v", err)
+		t.Fatalf("failed to configure decisions: %v", err)
 	}
 	status2 := adapter.GetStatus()
-	if !status2.JevEnabled {
-		t.Error("expected Jev to be enabled")
+	if status2.JevEnabled {
+		t.Error("expected Jev cloud to remain disabled")
 	}
-	if status2.Mode != decisions.ModeCascade {
-		t.Errorf("expected mode %q, got %q", decisions.ModeCascade, status2.Mode)
+	if status2.Mode != decisions.ModeLocalOnly {
+		t.Errorf("expected mode %q, got %q", decisions.ModeLocalOnly, status2.Mode)
 	}
 
 	// 4. Configure to disable Jev -> switches back to ModeLocalOnly

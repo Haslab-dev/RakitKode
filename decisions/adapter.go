@@ -40,21 +40,11 @@ type DecisionConfig struct {
 }
 
 // DefaultDecisionConfig returns the production configuration defaults.
-// Pandu-Micro is the default model; Jev is disabled unless explicitly enabled in config.
+// Routing runs 100% locally via Pandu-Micro; Jev cloud is permanently disabled.
 func DefaultDecisionConfig() DecisionConfig {
-	enableJev := false
-	if env := strings.ToLower(strings.TrimSpace(os.Getenv("JEV_ENABLED"))); env == "true" || env == "1" {
-		enableJev = true
-	} else if env := strings.ToLower(strings.TrimSpace(os.Getenv("RAKIT_ENABLE_JEV"))); env == "true" || env == "1" {
-		enableJev = true
-	}
-	mode := ModeLocalOnly
-	if enableJev {
-		mode = ModeCascade
-	}
 	return DecisionConfig{
-		EnableJev:           enableJev,
-		Mode:                mode,
+		EnableJev:           false,
+		Mode:                ModeLocalOnly,
 		ConfidenceThreshold: 0.90,
 		FallbackToLocal:     true,
 	}
@@ -191,23 +181,14 @@ func (a *DecisionsFileAdapter) Save() error {
 	return os.WriteFile(a.filePath, data, 0o644)
 }
 
-// Configure updates settings and synchronizes the router.
+// Configure updates settings; Jev cloud is disabled so Mode stays local_only.
 func (a *DecisionsFileAdapter) Configure(cfg DecisionConfig) error {
 	a.mu.Lock()
-	if cfg.EnableJev && (cfg.Mode == "" || cfg.Mode == ModeLocalOnly) {
-		cfg.Mode = ModeCascade
-	} else if !cfg.EnableJev && (cfg.Mode == "" || cfg.Mode == ModeCascade || cfg.Mode == ModeJevOnly) {
-		cfg.Mode = ModeLocalOnly
-	}
+	cfg.EnableJev = false
+	cfg.Mode = ModeLocalOnly
 	a.config = cfg
 	if a.router != nil {
-		a.router.SetEnabled(cfg.EnableJev)
-		if cfg.JevAPIKey != "" {
-			a.router.SetAPIKey(cfg.JevAPIKey)
-		}
-		if cfg.JevEndpoint != "" {
-			a.router.SetEndpoint(cfg.JevEndpoint)
-		}
+		a.router.SetEnabled(false)
 	}
 	a.mu.Unlock()
 
@@ -242,87 +223,26 @@ func (a *DecisionsFileAdapter) GetStatus() DecisionStatus {
 // with guaranteed fallback to the in-process local neural model.
 func (a *DecisionsFileAdapter) Route(ctx context.Context, prompt string, allTools []llm.ToolDefinition) ([]llm.ToolDefinition, *RouteDecision) {
 	a.mu.RLock()
-	cfg := a.config
-	router := a.router
 	local := a.localEngine
 	a.mu.RUnlock()
 
 	if strings.TrimSpace(prompt) == "" || len(allTools) == 0 {
 		return allTools, nil
 	}
-
-	// 1. Local-Only Mode or Jev Disabled or No Key -> Run Local Small Model directly (<40 µs)
-	if cfg.Mode == ModeLocalOnly || !cfg.EnableJev || router == nil || !router.IsEnabled() {
-		return local.Route(ctx, prompt, allTools)
-	}
-
-	// 2. Cascade Mode: Tier-0 Local Check
-	if cfg.Mode == ModeCascade {
-		neural := local.NeuralEngine()
-		cat, conf, needsTools := neural.PredictCategory(prompt)
-
-		// High confidence local prediction: route immediately without cloud latency
-		threshold := cfg.ConfidenceThreshold
-		if threshold <= 0 {
-			threshold = 0.90
-		}
-		if conf >= threshold && needsTools > 0.8 {
-			filtered := filterToolsByCategory(cat, prompt, allTools)
-			return filtered, &RouteDecision{
-				Category:   cat,
-				Confidence: conf,
-				NeedsTools: needsTools,
-				Model:      SmallModelVersion,
-			}
-		}
-	}
-
-	// 3. Cloud Jev Routing (with automatic local fallback on error)
-	routed, dec := router.Route(ctx, prompt, allTools)
-	if dec != nil && (dec.Model == "jev" || strings.HasPrefix(dec.Model, "jev-")) {
-		return routed, dec
-	}
-
-	// Fallback triggered inside router
-	return routed, dec
+	return local.Route(ctx, prompt, allTools)
 }
 
-// DecideAgentRole resolves sub-agent role recommendations.
+// DecideAgentRole resolves sub-agent role recommendations locally.
 func (a *DecisionsFileAdapter) DecideAgentRole(ctx context.Context, task string, availableRoles []string) *RoleDecision {
 	a.mu.RLock()
-	cfg := a.config
-	router := a.router
 	local := a.localEngine
 	a.mu.RUnlock()
-
-	if cfg.Mode == ModeLocalOnly || !cfg.EnableJev || router == nil || !router.IsEnabled() {
-		return local.DecideRole(ctx, task, availableRoles)
-	}
-
-	dec := router.DecideAgentRole(ctx, task, availableRoles)
-	if dec != nil {
-		return dec
-	}
 
 	return local.DecideRole(ctx, task, availableRoles)
 }
 
-// DecideSubagent matches tasks to configured specialist sub-agents.
+// DecideSubagent matches tasks to configured specialist sub-agents locally.
 func (a *DecisionsFileAdapter) DecideSubagent(ctx context.Context, task string, candidates []SubagentCandidate) *SubagentDecision {
-	a.mu.RLock()
-	cfg := a.config
-	router := a.router
-	a.mu.RUnlock()
-
-	if cfg.Mode == ModeLocalOnly || !cfg.EnableJev || router == nil || !router.IsEnabled() {
-		return HeuristicSubagentDecision(task, candidates)
-	}
-
-	dec := router.DecideSubagent(ctx, task, candidates)
-	if dec != nil {
-		return dec
-	}
-
 	return HeuristicSubagentDecision(task, candidates)
 }
 
