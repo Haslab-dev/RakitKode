@@ -169,6 +169,9 @@ type Session struct {
 	CustomRules   string    `json:"custom_rules,omitempty"`
 	CreatedAt     time.Time `json:"created_at,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at"`
+	// Telemetry aggregates per-turn tiering, KV-cache and latency metrics.
+	// In-memory only: it is rebuilt as turns run, so it is never persisted.
+	Telemetry *TelemetrySummary `json:"-"`
 }
 
 type Manager struct {
@@ -194,6 +197,11 @@ type Manager struct {
 	stepCancelFuncs map[string]context.CancelFunc // session id -> active step cancel func for mid-turn steering preemption
 	runningTurns    map[string]bool
 	loopDetectors   map[string]*LoopDetector
+	// turnTelemetry holds in-flight turn accumulators so finishTurn can fold a
+	// turn's metrics into the session *before* the session flips to idle.
+	// Without this, a consumer polling on idle (the TUI's /cost) could read
+	// telemetry that had not been recorded yet.
+	turnTelemetry map[string]*turnTelemetryAccumulator
 	thrashMu        sync.Mutex
 	thrashStates    map[string]*thrashState // session id -> thrash-alarm state
 	steerChannels   map[string]chan string  // session id -> channel for mid-turn user steering prompts
@@ -376,6 +384,7 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 		stepCancelFuncs:  make(map[string]context.CancelFunc),
 		runningTurns:     make(map[string]bool),
 		loopDetectors:    make(map[string]*LoopDetector),
+		turnTelemetry:    make(map[string]*turnTelemetryAccumulator),
 		thrashStates:     make(map[string]*thrashState),
 		steerChannels:    make(map[string]chan string),
 		subagentNotes:    make(map[string][]SubagentNotification),
@@ -2221,6 +2230,31 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 	}
 
+	// Observability: one accumulator per user turn. It is recorded on every
+	// return path via the deferred call below, so partial/failed turns are
+	// measured too. Escalation mirrors the exact condition used when deciding
+	// whether sticky fast-tier tool definitions may be replaced.
+	m.mu.RLock()
+	pinnedTierAtStart := ""
+	if s := m.sessions[sessionID]; s != nil {
+		pinnedTierAtStart = s.PinnedTier
+	}
+	m.mu.RUnlock()
+	telTurn := newTurnAccumulator(sessionID, 0)
+	telTurn.escalated = pinnedTierAtStart == "fast" &&
+		(turnHasGoal || turnPlanMode || turnTier == "reasoning")
+	// Register the in-flight accumulator so finishTurn can fold it into the
+	// session before the session flips to idle. The deferred call is the
+	// fallback for paths that never reach finishTurn; it is idempotent, so a
+	// turn is only ever recorded once.
+	m.mu.Lock()
+	if m.turnTelemetry == nil {
+		m.turnTelemetry = make(map[string]*turnTelemetryAccumulator)
+	}
+	m.turnTelemetry[sessionID] = telTurn
+	m.mu.Unlock()
+	defer m.recordTurnTelemetry(telTurn)
+
 	budgetSpent := 0
 	consecutiveToolFailures := 0
 	// Keep the full transcript by default. Sliding the window one message per
@@ -2233,7 +2267,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	verificationNudges := 0
 	editedSinceLastVerify := false
 	pendingVerificationNudge := false
-	readOnlyCallsInTurn := 0
+	readsSinceEdit := 0
+	hasEditedInTurn := false
 	streamTimeoutRetries := 0
 	contextOverflowRetries := 0
 	const maxContextOverflowRetries = 5
@@ -2383,8 +2418,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if !panduDec.ShouldDelegate && panduDec.Model != "" && turnTier == "fast" {
 			volatileParts = append(volatileParts, "Direct execution preferred: handle with parallel read/search, do not spawn a subagent.")
 		}
-		if readOnlyCallsInTurn >= 6 && !editedSinceLastVerify && !turnHasGoal {
+		if !turnHasGoal && readsSinceEdit >= 6 && !editedSinceLastVerify {
 			volatileParts = append(volatileParts, "Context gathered (6+ reads). Stop exploring and synthesize your concise answer/design now (keep output focused and under ~1500 words).")
+		} else if turnHasGoal && readsSinceEdit >= 8 && !hasEditedInTurn {
+			volatileParts = append(volatileParts, "ANTI-CONFIRM-LOOP: You have already run 8+ exploration/read commands without writing any code or test. Stop 'let me confirm' reads — start writing/editing the implementation or test file NOW, then run tests to verify.")
 		}
 		if folder != "" {
 			if gitBlock := buildGitStatusBlock(folder); gitBlock != "" {
@@ -2556,12 +2593,17 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if sess != nil && !isFinalSummaryStep && dialect != "xml" {
 			fp := llm.PrefixFingerprint(messages[:1], toolDefs)
 			m.mu.Lock()
-			if sess.LastPrefixFingerprint != "" && sess.LastPrefixFingerprint != fp {
+			busted := sess.LastPrefixFingerprint != "" && sess.LastPrefixFingerprint != fp
+			if busted {
 				log.Printf("[cache:%s] CACHE PREFIX BUST: %s -> %s (turn %d)", sessionID, sess.LastPrefixFingerprint, fp, turnNum)
 			}
 			sess.LastPrefixFingerprint = fp
 			m.mu.Unlock()
+			if busted {
+				telTurn.addCacheBust()
+			}
 		}
+		telTurn.noteStep()
 
 		var dialectScanner *xmlDialectScanner
 		// Apply any late system-prompt additions (e.g. the final-summary
@@ -2608,7 +2650,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		var toolCallOrder []int
 
 		llmCtx := llm.WithSessionID(stepCtx, sessionID)
-		if m.llmClient != nil && m.llmClient.IsDeepSeekOrGLM(turnModel) {
+		if m.llmClient != nil && m.llmClient.SupportsDefaultEffortCap(turnModel) {
 			if turnTier == "fast" {
 				llmCtx = llm.WithReasoningEffortOverride(llmCtx, llm.EffortOff)
 			} else if m.llmClient.ActiveReasoningEffort() == "" {
@@ -2626,8 +2668,24 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			m.finishTurn(sessionID, "no llm client configured")
 			return
 		}
+		// Observability: record the routing actually used for this step. The
+		// effort is the one that will reach the wire (clamped to what the model
+		// supports), so "default" versus "clamped to off" stays distinct.
+		if ov := llm.ReasoningEffortOverrideFrom(llmCtx); ov != "" {
+			cfg := m.llmClient.GetConfig()
+			telTurn.setRouting(turnTier, turnModel, llm.EffectiveWireEffort(cfg.ProviderID, cfg.BaseURL, turnModel, ov))
+		} else if m.llmClient != nil {
+			cfg := m.llmClient.GetConfig()
+			telTurn.setRouting(turnTier, turnModel, llm.EffectiveWireEffort(cfg.ProviderID, cfg.BaseURL, turnModel, m.llmClient.ActiveReasoningEffort()))
+		}
 		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, turnModel, messages, toolDefs,
 			func(deltaContent string, deltaReasoning string) {
+				// Observability: the first non-empty delta of the turn stamps TTFT.
+				// The accumulator ignores later stamps, so per-step re-entry in a
+				// multi-step tool loop still measures true time-to-first-token.
+				if deltaContent != "" || deltaReasoning != "" {
+					telTurn.markFirstToken()
+				}
 				m.mu.Lock()
 				if deltaReasoning != "" {
 					assistant.appendThinking(deltaReasoning)
@@ -2842,6 +2900,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					code))
 				return
 			}
+			// Classify the failure *before* finishing the turn: finishTurn folds
+			// this turn's telemetry into the session summary, so a flag set
+			// afterwards would never reach the record.
+			telTurn.noteProviderError(isHTTP400Error(err))
 			m.finishTurn(sessionID, fmt.Sprintf("Error calling LLM: %v", err))
 			return
 		}
@@ -2901,6 +2963,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		sess.TokenUsage.PromptCacheHitTokens += resp.TokenUsage.PromptCacheHitTokens
 		sess.TokenUsage.PromptCacheMissTokens += resp.TokenUsage.PromptCacheMissTokens
 		sess.TokenUsage.TotalTokens += resp.TokenUsage.TotalTokens
+		// Observability: fold this step's usage into the per-turn record.
+		telTurn.addUsage(resp.TokenUsage.PromptTokens, resp.TokenUsage.CompletionTokens, resp.TokenUsage.CachedTokens)
 		sess.ContextTokens = resp.TokenUsage.PromptTokens
 		if sess.TokenUsage.PromptTokens > 0 {
 			totalCached := sess.TokenUsage.CachedTokens
@@ -2951,6 +3015,26 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			"model":    activeModel,
 			"provider": m.inferProvider(activeModel),
 			"tier":     turnTier,
+		}
+		// Observability: attach the in-flight turn's telemetry so consumers see
+		// tier/effort/cache-bust/TTFT without waiting for the turn to end.
+		if tel := telTurn.partial(); tel.SessionID != "" {
+			usageData["telemetry"] = map[string]interface{}{
+				"tier":             tel.Tier,
+				"model":            tel.Model,
+				"effective_effort": tel.Effort,
+				"cache_busts":      tel.CacheBusts,
+				"escalated":        tel.Escalated,
+				"steps":            tel.Steps,
+				"ttft_ms":          float64(tel.TTFT) / float64(time.Millisecond),
+				"turn_ms":          float64(tel.Total) / float64(time.Millisecond),
+			}
+			if sess != nil {
+				if sess.Telemetry == nil {
+					sess.Telemetry = NewTelemetrySummary()
+				}
+				usageData["telemetry_summary"] = sess.Telemetry.Snapshot()
+			}
 		}
 		m.mu.Unlock()
 		m.emitAgentEvent(events.AgentUsage, sessionID, usageData)
@@ -3088,8 +3172,15 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			editedSinceLastVerify = trackVerificationState(toolCalls, failures, editedSinceLastVerify)
 			for _, tc := range toolCalls {
 				switch strings.ToLower(tc.Name) {
+				case "write", "write_file", "edit", "edit_file", "multiedit":
+					readsSinceEdit = 0
+					hasEditedInTurn = true
 				case "read", "read_file", "read_multiple", "search", "index", "find", "glob":
-					readOnlyCallsInTurn++
+					readsSinceEdit++
+				case "bash":
+					if !hasEditedInTurn {
+						readsSinceEdit++
+					}
 				}
 			}
 			budgetSpent += spent
@@ -3273,10 +3364,18 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			continue // re-enter reasoning loop!
 		}
 
-		// Check for autonomous Long Horizon Goal loop (DeerFlow port)
+		// Check for autonomous Long Horizon Goal loop (DeerFlow port).
+		// An explicit MaxSteps is a hard per-turn budget the user asked for:
+		// relaunching a fresh continuation turn would hand the goal a brand-new
+		// iteration budget and silently multiply that cap, so stand down instead.
 		m.mu.RLock()
 		hasActiveGoal := sess != nil && sess.Goal != nil && sess.Goal.Status == "active"
+		explicitStepCap := sess != nil && sess.MaxSteps > 0
 		m.mu.RUnlock()
+		if ctx.Err() == nil && hasActiveGoal && explicitStepCap {
+			m.finishTurn(sessionID, "")
+			return
+		}
 		if ctx.Err() == nil && hasActiveGoal {
 			m.handleGoalTurnEnd(ctx, sessionID)
 			return
@@ -3668,6 +3767,10 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 	sess.PendingTools = nil
 	sess.PendingQuestions = nil
 	m.clearJournal(sessionID)
+	// Fold this turn's telemetry in while we still hold the lock, so a consumer
+	// that observes the session as idle (the TUI's /cost) never reads a turn
+	// that finished but was not counted yet.
+	m.flushTurnTelemetryLocked(sessionID)
 	// A turn that failed because the model/provider is unusable ends in
 	// StateUnavailable rather than StateIdle, so waiters and the sidebar
 	// report it as not-done instead of "completed with notice".
@@ -5397,6 +5500,23 @@ STRICT REQUIREMENTS:
    - Concrete next steps for the user or next turn
 3. Respond with text ONLY.`
 
+// isHTTP400Error reports whether a provider error came back as an HTTP 400.
+// A 400 means the request body itself was rejected (bad tool-call shape, an
+// unsupported reasoning field, a malformed assistant turn), which is exactly
+// what the tool-loop invariants must drive to zero. Telemetry counts these so a
+// regression surfaces as a number instead of a log line.
+func isHTTP400Error(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "status 400") {
+		return true
+	}
+	// Some gateways wrap the status without the "status" prefix.
+	return strings.Contains(msg, "bad request") && !strings.Contains(msg, "status 413")
+}
+
 // isContextOverflowError detects whether an error from the LLM indicates a context length overflow.
 func isContextOverflowError(err error) bool {
 	if err == nil {
@@ -5947,7 +6067,38 @@ func (m *Manager) messagesToLLM(msgs []AgentMessage) []llm.LLMMessage {
 			}
 		}
 	}
-	return out
+	return scrubUnansweredToolCalls(out)
+}
+
+// scrubUnansweredToolCalls removes tool_call declarations that have no matching
+// tool result in the outgoing payload. Compaction, cancellation and interruption
+// can all leave an assistant message advertising a tool_call whose result never
+// landed; OpenAI-compatible providers (DeepSeek, GLM) reject such a payload with
+// HTTP 400. Dropping the unanswered declaration keeps the request valid while
+// leaving the surrounding conversation intact.
+func scrubUnansweredToolCalls(msgs []llm.LLMMessage) []llm.LLMMessage {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	answered := make(map[string]bool, len(msgs))
+	for _, m := range msgs {
+		if m.ToolCallID != "" {
+			answered[m.ToolCallID] = true
+		}
+	}
+	for i := range msgs {
+		if len(msgs[i].ToolCalls) == 0 {
+			continue
+		}
+		kept := msgs[i].ToolCalls[:0:0]
+		for _, tc := range msgs[i].ToolCalls {
+			if answered[tc.ID] {
+				kept = append(kept, tc)
+			}
+		}
+		msgs[i].ToolCalls = kept
+	}
+	return msgs
 }
 
 // newAssistantMessage creates the streaming assistant message for a turn,
@@ -6521,6 +6672,7 @@ Instruction precedence: this system prompt defines your identity and rules for t
 ## Direct Action & Anti-Looping (CRITICAL)
 - **Concise Thinking**: Keep internal reasoning to 3-5 short decision sentences (never draft code, entire file contents, or exhaustive proofs in thinking blocks). Decide and IMMEDIATELY call the tool.
 - **Parallel Tool Calls**: Emit all independent read, search, grep, and list calls together in ONE turn instead of serial roundtrips. Prefer 'read_multiple' when reading >1 file or range.
+- **No Pre-Edit Confirm Loops**: Understand the context in 1–2 parallel read batches, then IMMEDIATELY write code/tests. Never chain 'Let me confirm/verify one more thing' read-only turns before writing.
 - **Targeted Edits & Scope Discipline**: Prefer 'edit' / 'edit_file' (small diff) over full-file 'write'. Modify ONLY what the user explicitly requested (e.g. if asked for exported functions, do not touch unexported helpers).
 - **Draft in Files, Not Thoughts**: Write code directly into files using write/edit. Do not mentally simulate 100+ lines of code inside thinking blocks.
 - **No Rabbit Holes**: Do not get sidetracked searching through dozens of skills, probing deep system asset font directories, or debating package stubs. If a user asks for motion graphics or video (e.g. using Remotion, Hyperframe, HTML5 canvas), build the composition directly in '~/.forge-ade/motion/motion.html' or workspace files using standard React/Remotion/Canvas code without endless pre-flight exploration.

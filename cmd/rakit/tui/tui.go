@@ -128,6 +128,9 @@ type Model struct {
 	estimatedCost float64
 	costSavings   float64
 	savingsPct    float64
+	// telemetry is the session's per-turn tier/KV-cache/latency summary,
+	// refreshed alongside the token counters.
+	telemetry agent.TelemetrySnapshot
 
 	// header cache: mcp servers up/total + connected tool count, skills count
 	mcpUp     int
@@ -1155,6 +1158,9 @@ func (m *Model) pullSession() {
 	}
 	m.contextTokens = sess.ContextTokens
 	m.cacheHit = sess.CacheHitRate
+	if m.mgr != nil {
+		m.telemetry = m.mgr.SessionTelemetry(m.sessionID)
+	}
 	m.estimatedCost = sess.EstimatedCost
 	if m.estimatedCost <= 0 && (m.tokensIn > 0 || m.tokensOut > 0) {
 		m.estimatedCost = llm.EstimateCost(m.modelName, m.tokensIn, m.tokensOut, m.tokensCached)

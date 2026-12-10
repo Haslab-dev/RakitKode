@@ -871,6 +871,21 @@ func (c *LLMClient) RefreshProviderModels(ctx context.Context, id string) ([]str
 // without collapsing distinct levels: "max", "xhigh" and "high" are different
 // settings on providers that support them, so they must survive to
 // applyReasoningParams, which clamps per model.
+// EffectiveWireEffort reports the reasoning-effort level that a request for
+// this provider/model/effort combination actually carries on the wire. An
+// empty result means nothing is sent (provider default), which is what
+// observability needs to distinguish "config was empty" from "config was
+// clamped away by the model's capability".
+func EffectiveWireEffort(providerID, baseURL, model, effort string) string {
+	norm := normalizeReasoningEffort(effort)
+	if strings.TrimSpace(norm) == "" {
+		return ""
+	}
+	family := providerFamily(providerID, baseURL, model)
+	capb := ReasoningCapabilityForFamily(family, model)
+	return NearestEffortLevel(capb, norm)
+}
+
 func normalizeReasoningEffort(effort string) string {
 	e := strings.ToLower(strings.TrimSpace(effort))
 	switch e {
@@ -1190,6 +1205,27 @@ func isDeepSeekThinkingActive(family, model string, reqBody map[string]interface
 	return false
 }
 
+// isVolatileRuntimeMessage reports whether a user message is injected runtime
+// context (a trailing <system-reminder> block) rather than a genuine user turn.
+//
+// The agent re-injects this reminder on every tool-loop step to keep the cached
+// prefix warm, so it must never be treated as a turn boundary when deciding
+// which assistant tool-call messages still belong to the in-flight loop.
+// Treating it as a boundary would demote the active loop to a "completed turn"
+// and strip the reasoning_content DeepSeek/GLM require on tool-call messages,
+// which the provider answers with HTTP 400.
+func isVolatileRuntimeMessage(m LLMMessage) bool {
+	if m.Role != RoleUser {
+		return false
+	}
+	s, ok := m.Content.(string)
+	if !ok {
+		return false
+	}
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "<system-reminder>") && strings.HasSuffix(t, "</system-reminder>")
+}
+
 // sanitizeMessagesReasoningContent ensures `reasoning_content` is preserved on
 // assistant tool-call messages during active tool loops for DeepSeek/GLM/etc.,
 // backfilled with a non-empty placeholder on DeepSeek thinking tool-loops if
@@ -1202,9 +1238,11 @@ func sanitizeMessagesReasoningContent(family, model string, reqBody map[string]i
 	supports := supportsReasoningContentField(family, model)
 	dsThinking := isDeepSeekThinkingActive(family, model, reqBody)
 
+	// Find the last *genuine* user turn. Volatile runtime reminders are skipped
+	// so an in-flight tool loop is not mistaken for a completed prior turn.
 	lastUserIdx := -1
 	for i, m := range messages {
-		if m.Role == RoleUser {
+		if m.Role == RoleUser && !isVolatileRuntimeMessage(m) {
 			lastUserIdx = i
 		}
 	}

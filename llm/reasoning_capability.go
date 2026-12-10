@@ -278,6 +278,44 @@ func (c *LLMClient) ActiveReasoningEffort() string {
 	return c.reasoningEffort
 }
 
+func isChineseThinkingFamily(fam string) bool {
+	switch fam {
+	case "deepseek", "glm", "qwen", "kimi", "minimax", "mimo", "ling", "doubao":
+		return true
+	}
+	return false
+}
+
+// SupportsDefaultEffortCap reports whether model belongs to a thinking-enabled
+// Chinese/reasoning family (DeepSeek, GLM, Qwen, Kimi, MiniMax, MiMo, Ling,
+// Doubao) that benefits from automatic EffortOff on fast turns and EffortLow
+// default on regular turns.
+func (c *LLMClient) SupportsDefaultEffortCap(model string) bool {
+	fam := modelFamily(model)
+	if isChineseThinkingFamily(fam) {
+		return true
+	}
+	if c == nil {
+		return false
+	}
+	pid := c.FindProviderForModel(model)
+	if pid == "" {
+		c.mu.RLock()
+		pid = c.providerID
+		baseURL := c.baseURL
+		c.mu.RUnlock()
+		return isChineseThinkingFamily(providerFamily(pid, baseURL, model))
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, p := range c.profiles {
+		if p.ID == pid {
+			return isChineseThinkingFamily(providerFamily(p.ID, p.BaseURL, model))
+		}
+	}
+	return false
+}
+
 // IsDeepSeekOrGLM reports whether the given model (or active client profile)
 // belongs to the DeepSeek or GLM family.
 func (c *LLMClient) IsDeepSeekOrGLM(model string) bool {
@@ -346,7 +384,10 @@ func IsReasoningModel(model string) bool {
 	if strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "gpt-5") {
 		return true
 	}
-	if strings.Contains(m, "pro") && (strings.HasPrefix(m, "deepseek") || strings.HasPrefix(m, "gemini") || strings.HasPrefix(m, "inadigital")) {
+	if strings.Contains(m, "pro") && (strings.HasPrefix(m, "deepseek") || strings.HasPrefix(m, "gemini") || strings.HasPrefix(m, "inadigital") || strings.HasPrefix(m, "mimo") || strings.HasPrefix(m, "kimi")) {
+		return true
+	}
+	if strings.HasPrefix(m, "qwen3") || strings.HasPrefix(m, "qwen-max") || strings.HasPrefix(m, "kimi-k") || strings.HasPrefix(m, "minimax-m") || strings.HasPrefix(m, "doubao-seed") {
 		return true
 	}
 	if strings.HasPrefix(m, "claude-") && (strings.Contains(m, "opus") || strings.Contains(m, "sonnet")) {
@@ -361,8 +402,11 @@ var familyFastCandidates = map[string][]string{
 	"anthropic": {"claude-3-5-haiku-20241022", "claude-haiku-4-5"},
 	"gemini":    {"gemini-2.5-flash", "gemini-3-flash"},
 	"openai":    {"gpt-4o-mini", "gpt-4.1-mini"},
-	"qwen":      {"qwen-turbo", "qwen-plus", "qwen3-flash"},
+	"qwen":      {"qwen-turbo", "qwen-plus", "qwen3-flash", "qwen3-8-flash"},
 	"kimi":      {"kimi-k2-turbo-preview", "moonshot-v1-8k"},
+	"minimax":   {"minimax-m3-1-flash", "minimax-m2-7-highspeed"},
+	"mimo":      {"mimo-v2-6-flash"},
+	"ling":      {"ling-flash-2.0"},
 }
 
 // FindFastModelFor resolves a fast-tier model in the same provider/family as

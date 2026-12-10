@@ -88,19 +88,10 @@ func TestMaxStepsStrictComplianceNoInfiniteLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		s, ok := mgr.GetSession(sess.ID)
-		if ok && s.State == StateIdle {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	s, ok := mgr.GetSession(sess.ID)
-	if !ok || s.State != StateIdle {
-		t.Fatalf("session did not finish within deadline; state=%v", s.State)
-	}
+	// Poll under the manager lock: GetSession hands back a live *Session
+	// pointer, so reading s.State after the lock is released races with the
+	// turn goroutine mutating it.
+	waitSessionIdle(t, mgr, sess.ID, 8*time.Second)
 	if got := int(reqCount.Load()); got > maxSteps {
 		t.Fatalf("LLM called %d times, exceeding max_steps=%d", got, maxSteps)
 	}
@@ -144,14 +135,7 @@ func TestMaxStepsStrictComplianceWithContextOverflow(t *testing.T) {
 	defer cancel()
 	_ = mgr.SendMessage(ctx, sess.ID, "trigger overflow", nil)
 
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		s, ok := mgr.GetSession(sess.ID)
-		if ok && s.State == StateIdle {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitSessionIdle(t, mgr, sess.ID, 8*time.Second)
 
 	if got := int(reqCount.Load()); got > maxSteps {
 		t.Fatalf("LLM called %d times on context overflow, exceeding max_steps=%d", got, maxSteps)
@@ -235,6 +219,9 @@ func TestDeepSeekToolLoopPassesReasoningContent(t *testing.T) {
 	}
 }
 
+// TestClassifyTaskTierWithPanduDecision verifies Pandu-Micro decisions steer
+// tier selection: low NeedsTools without delegation goes fast, while planning
+// roles or high-confidence delegation stay on the reasoning tier.
 func TestClassifyTaskTierWithPanduDecision(t *testing.T) {
 	// Pandu-Micro predicts low NeedsTools or read/explore without delegation -> fast.
 	if got := ClassifyTaskTierWithDecision("check this file", "read", decisions.FullDecision{
@@ -258,6 +245,8 @@ func TestClassifyTaskTierWithPanduDecision(t *testing.T) {
 	}
 }
 
+// TestStickyPinnedToolsAndPrefixFingerprint verifies the prompt prefix
+// fingerprint stays stable across steps so pinned tools keep their cache slot.
 func TestStickyPinnedToolsAndPrefixFingerprint(t *testing.T) {
 	// Verify PrefixFingerprint is identical regardless of phaseCtx in volatileParts.
 	toolsA := []llm.ToolDefinition{

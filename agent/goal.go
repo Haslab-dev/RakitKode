@@ -600,15 +600,20 @@ func (m *Manager) EvaluateGoalCompletion(ctx context.Context, sessionID string, 
 // SetGoal activates a long-horizon goal for a session.
 func (m *Manager) SetGoal(sessionID string, objective string, maxContinuations ...int) (*GoalState, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	sess, ok := m.sessions[sessionID]
 	if !ok {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("session %s not found", sessionID)
 	}
 	goal := BuildGoalState(objective, maxContinuations...)
 	sess.Goal = goal
 	sess.Progress.CurrentGoal = goal.Objective
 	m.saveSessionLocked(sessionID)
+	m.mu.Unlock()
+
+	// Publish after releasing m.mu: bus subscribers routinely call back into the
+	// Manager (which takes m.mu.RLock), and sync.RWMutex is not reentrant — so
+	// emitting while holding the write lock deadlocks the caller.
 	m.emitSessionUpdate(sessionID)
 	return goal, nil
 }

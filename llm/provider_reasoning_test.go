@@ -350,4 +350,18 @@ func TestFindFastModelForDeepSeekAndGLM(t *testing.T) {
 	if got := c2.FindFastModelFor("glm-5.4"); got != "glm-4.5-air" {
 		t.Errorf("FindFastModelFor(glm-5.4) with Z.AI profile = %q, want glm-4.5-air", got)
 	}
+
+	for _, chineseModel := range []string{
+		"inadigital-flash", "inadigital-pro", "deepseek-chat", "glm-5.3-flash",
+		"qwen3.5-plus", "kimi-k2.6", "minimax-m3", "mimo-v2-6-flash", "ling-flash-2.0", "doubao-seed-1-6",
+	} {
+		if !c.SupportsDefaultEffortCap(chineseModel) {
+			t.Errorf("SupportsDefaultEffortCap(%q) = false, want true", chineseModel)
+		}
+	}
+	for _, nonChinese := range []string{"gpt-4o", "gemini-4-hydrogen-xhigh", "claude-sonnet-5-5"} {
+		if c.SupportsDefaultEffortCap(nonChinese) {
+			t.Errorf("SupportsDefaultEffortCap(%q) = true, want false", nonChinese)
+		}
+	}
 }

@@ -771,7 +771,59 @@ func actionCost(m *Model) ([]string, tea.Cmd) {
 			toolDotOKStyle.Render(fmt.Sprintf("%s (%.1f%% saved)", llm.FormatCost(m.costSavings), m.savingsPct)),
 			statusStyle.Render(llm.FormatCost(grossCost))))
 	}
+	out = append(out, renderTelemetryLines(m.telemetry)...)
 	return out, nil
+}
+
+// renderTelemetryLines formats the per-session tiering / KV-cache / latency
+// telemetry block shown by /cost. It returns nothing until the session has
+// completed at least one turn, so early sessions stay uncluttered.
+func renderTelemetryLines(t agent.TelemetrySnapshot) []string {
+	if t.Turns == 0 {
+		return nil
+	}
+	out := []string{"", headerStyle.Render("routing & cache telemetry")}
+
+	tier := fmt.Sprintf("fast %d · reasoning %d", t.FastTurns, t.ReasoningTurns)
+	if t.Escalations > 0 {
+		tier += fmt.Sprintf(" · %d escalated", t.Escalations)
+	}
+	out = append(out, fmt.Sprintf("  %-14s %s across %d turn(s)", "tier mix", tier, t.Turns))
+
+	if t.HasLast && t.Last.Tier != "" {
+		effort := t.Last.Effort
+		if effort == "" {
+			effort = "provider default"
+		}
+		out = append(out, fmt.Sprintf("  %-14s %s · effort %s", "last turn", t.Last.Tier, effort))
+	}
+
+	bustStyle := cacheGreenStyle
+	if t.CacheBusts > 0 {
+		bustStyle = cacheGoldStyle
+	}
+	out = append(out, fmt.Sprintf("  %-14s %s across %d turn(s)", "prefix busts",
+		bustStyle.Render(fmt.Sprintf("%d", t.CacheBusts)), t.BustyTurns))
+
+	latency := ""
+	if t.TTFTAvgMs > 0 {
+		latency = fmt.Sprintf("ttft avg %.0fms · max %.0fms", t.TTFTAvgMs, t.TTFTMaxMs)
+	} else {
+		latency = "ttft n/a (no streamed token)"
+	}
+	if t.TurnAvgMs > 0 {
+		latency += fmt.Sprintf(" · turn avg %.0fms", t.TurnAvgMs)
+	}
+	out = append(out, fmt.Sprintf("  %-14s %s", "latency", latency))
+
+	if t.HTTP400Count > 0 {
+		out = append(out, fmt.Sprintf("  %-14s %s", "http 400",
+			errorStyle.Render(fmt.Sprintf("%d (tool-loop invariant violated)", t.HTTP400Count))))
+	} else {
+		out = append(out, fmt.Sprintf("  %-14s %s", "http 400",
+			toolDotOKStyle.Render("0 · tool-loop invariant held")))
+	}
+	return out
 }
 
 // actionDiff shows uncommitted git modifications in the active workspace.
