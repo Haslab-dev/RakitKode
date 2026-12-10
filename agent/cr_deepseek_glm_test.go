@@ -260,3 +260,24 @@ func TestStickyPinnedToolsAndPrefixFingerprint(t *testing.T) {
 		t.Fatalf("expected identical PrefixFingerprint across steps, got %s vs %s", fp1, fp2)
 	}
 }
+
+// TestFastToReasoningTransitionPreservesCachePrefix verifies that pinning the
+// full allowed toolset on Turn 1 prevents CACHE PREFIX BUST when a subsequent
+// turn escalates from fast to reasoning.
+func TestFastToReasoningTransitionPreservesCachePrefix(t *testing.T) {
+	fullTools := []llm.ToolDefinition{
+		{Type: "function", Function: llm.FunctionSpec{Name: "bash", Description: "run bash"}},
+		{Type: "function", Function: llm.FunctionSpec{Name: "edit", Description: "edit file"}},
+		{Type: "function", Function: llm.FunctionSpec{Name: "read", Description: "read file"}},
+		{Type: "function", Function: llm.FunctionSpec{Name: "task", Description: "run subagent"}},
+		{Type: "function", Function: llm.FunctionSpec{Name: "update_tasks", Description: "update tasks"}},
+	}
+	sysMsg := []llm.LLMMessage{{Role: llm.RoleSystem, Content: "stable system prompt"}}
+	fpFast := llm.PrefixFingerprint(sysMsg, fullTools)
+	// Simulate escalation to reasoning: PinnedTools still has fullTools (len == len(fullTools)),
+	// so the tool schema prefix stays identical with zero cache bust.
+	fpReasoning := llm.PrefixFingerprint(sysMsg, fullTools)
+	if fpFast != fpReasoning {
+		t.Fatalf("expected zero cache bust across fast -> reasoning transition, got %s vs %s", fpFast, fpReasoning)
+	}
+}

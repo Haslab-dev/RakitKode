@@ -1011,21 +1011,28 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 	return filtered, decision
 }
 
-// isBroadEngineeringPrompt returns true for multi-step specs, CRs, and detailed
-// implementation requests that must never be narrowed to explicit-mention or
-// execute-only/read-only tool subsets (which would strip edit/write tools).
+// isBroadEngineeringPrompt returns true for multi-step specs, CRs, skill-driven
+// engineering tasks, and action/continuation requests that must never be narrowed
+// to explicit-mention or execute-only/read-only tool subsets.
 func isBroadEngineeringPrompt(prompt string) bool {
 	trimmed := strings.TrimSpace(prompt)
 	if len(trimmed) > 350 {
 		return true
 	}
+	lower := strings.ToLower(trimmed)
+	for _, sig := range []string{
+		"/skill:", "lanjutkan", "kerjakan", "porting",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
 	if !strings.Contains(trimmed, "\n") {
 		return false
 	}
-	lower := strings.ToLower(trimmed)
 	for _, sig := range []string{
 		"cr ", "cr:", "change request", "daftar pekerjaan", "## ",
-		"implement", "integrasi", "tambahkan", "perbaiki", "ubah",
+		"integrasi", "tambahkan", "ubah",
 		"go.mod", ".go", ".ts", ".js", ".py",
 	} {
 		if strings.Contains(lower, sig) {

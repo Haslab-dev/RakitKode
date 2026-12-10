@@ -2580,11 +2580,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		} else {
 			m.mu.RLock()
 			var pinned []llm.ToolDefinition
+			strictPruning := os.Getenv("RAKIT_STRICT_TOOL_PRUNING") == "1"
 			if sess != nil && len(sess.PinnedTools) > 0 {
-				// Allow one-way escalation from fast -> reasoning (e.g. if user
-				// activates /goal or a complex task mid-session) so update_tasks/task
-				// become available without flipping back and forth.
-				if !(sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning")) {
+				// Re-pin only if a legacy/strict-pruned fast pin is missing full tools on escalation.
+				needsEscalation := sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning") && len(sess.PinnedTools) < len(m.toolReg.Definitions())
+				if !needsEscalation {
 					pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
 					copy(pinned, sess.PinnedTools)
 				}
@@ -2593,17 +2593,12 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 			if len(pinned) > 0 {
 				toolDefs = pinned
-				if jevRouted && len(routedTools) > 0 {
-					names := make([]string, 0, len(routedTools))
-					for _, rt := range routedTools {
-						names = append(names, rt.Function.Name)
-					}
-					volatileParts = append(volatileParts, "Focus tools for this turn: "+strings.Join(names, ", "))
-				}
 			} else {
-				if jevRouted {
+				if strictPruning && jevRouted {
 					toolDefs = FlattenToolDefinitions(routedTools)
 				} else {
+					// Pin the full allowed toolset from turn 1 so tool schemas remain
+					// byte-identical across fast/reasoning transitions (zero KV-cache busts).
 					toolDefs = FlattenToolDefinitions(m.toolReg.Definitions())
 				}
 				if sess != nil && len(toolDefs) > 0 {
@@ -2615,8 +2610,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					}
 					toolDefs = allowedDefs
 				}
-				// Fast-tier schema pruning on turn 1 before pinning.
-				if turnTier == "fast" && len(toolDefs) > 8 {
+				// Optional legacy fast-tier schema pruning only when explicitly enabled.
+				if strictPruning && turnTier == "fast" && len(toolDefs) > 8 {
 					lp := strings.ToLower(lastUserPrompt)
 					pruned := make([]llm.ToolDefinition, 0, len(toolDefs))
 					for _, td := range toolDefs {
@@ -2646,6 +2641,14 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 					sess.PinnedTier = turnTier
 					m.mu.Unlock()
 				}
+			}
+			// Keep router tool selection as a volatile focus hint (never busts prefix cache).
+			if jevRouted && len(routedTools) > 0 && len(routedTools) < len(toolDefs) {
+				names := make([]string, 0, len(routedTools))
+				for _, rt := range routedTools {
+					names = append(names, rt.Function.Name)
+				}
+				volatileParts = append(volatileParts, "Focus tools for this turn: "+strings.Join(names, ", "))
 			}
 		}
 		// Only inject update_tasks reminders when update_tasks is actually in the

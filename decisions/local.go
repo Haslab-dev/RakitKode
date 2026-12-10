@@ -155,21 +155,24 @@ func (lde *LocalDecisionEngine) Route(ctx context.Context, prompt string, allToo
 		}
 	}
 
-	// 2. Explicit tool citations (e.g. computer_screenshot, call edit, tool bash)
-	if mentioned := localExplicitToolMentions(trimmed, allTools); len(mentioned) > 0 {
-		lde.recordDecision("explicit-mention", false, time.Since(start))
-		return mentioned, &RouteDecision{
-			Category:   "explicit-mention",
-			Confidence: 0.99,
-			NeedsTools: 1.0,
-			Model:      "local-embedded",
+	// 2. Explicit tool citations only on short single-line direct tool invocations.
+	if len(trimmed) <= 120 && !strings.Contains(trimmed, "\n") {
+		if mentioned := localExplicitToolMentions(trimmed, allTools); len(mentioned) > 0 {
+			lde.recordDecision("explicit-mention", false, time.Since(start))
+			return mentioned, &RouteDecision{
+				Category:   "explicit-mention",
+				Confidence: 0.99,
+				NeedsTools: 1.0,
+				Model:      "local-embedded",
+			}
 		}
 	}
 
-	// 3. Embedded trained neural small model (trained via Python and compiled to Go)
+	// 3. Embedded trained neural small model (require high confidence >= 0.80 so
+	// ambiguous coding/porting prompts are never narrowed to read/execute-only).
 	if lde.neuralEngine != nil {
 		cat, conf, nt := lde.neuralEngine.PredictCategory(trimmed)
-		if cat != "" && conf >= 0.30 {
+		if cat != "" && conf >= 0.80 {
 			filtered := filterToolsByCategory(cat, trimmed, allTools)
 			dec := &RouteDecision{
 				Category:   cat,
