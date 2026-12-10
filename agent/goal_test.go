@@ -495,4 +495,9 @@ func TestGoalAndPhaseOmitUpdateTasksWhenUnavailable(t *testing.T) {
 	if hasToolDef([]llm.ToolDefinition{{Function: llm.FunctionSpec{Name: "run_code"}}}, "update_tasks") {
 		t.Errorf("expected hasToolDef to return false when update_tasks is absent")
 	}
+
+	crPrompt := "# CR Update: Bump RakitKode & Integrasi UI Job Timer\n## Daftar Pekerjaan\n1. Bump go.mod\n2. Tambahkan badge timer di app/native/pkg/ui"
+	if isGoal, _, _ := DetectGoalIntent(crPrompt); !isGoal {
+		t.Errorf("expected DetectGoalIntent to activate goal mode for structured CR Update")
+	}
 }

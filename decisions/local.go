@@ -127,6 +127,18 @@ func (lde *LocalDecisionEngine) Route(ctx context.Context, prompt string, allToo
 		return allTools, nil
 	}
 
+	// Detailed CRs / multi-step engineering specs need the full toolset (read + edit + write + bash);
+	// never strip edit/write tools via explicit-mention or narrow category filters.
+	if isBroadEngineeringPrompt(trimmed) {
+		lde.recordDecision("all", false, time.Since(start))
+		return filterToolsByCategory("all", trimmed, allTools), &RouteDecision{
+			Category:   "all",
+			Confidence: 0.95,
+			NeedsTools: 1.0,
+			Model:      "local-broad-guard",
+		}
+	}
+
 	// 1. Try fast local small model if configured
 	lde.mu.RLock()
 	endpoint := lde.endpoint

@@ -1011,6 +1011,30 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 	return filtered, decision
 }
 
+// isBroadEngineeringPrompt returns true for multi-step specs, CRs, and detailed
+// implementation requests that must never be narrowed to explicit-mention or
+// execute-only/read-only tool subsets (which would strip edit/write tools).
+func isBroadEngineeringPrompt(prompt string) bool {
+	trimmed := strings.TrimSpace(prompt)
+	if len(trimmed) > 350 {
+		return true
+	}
+	if !strings.Contains(trimmed, "\n") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, sig := range []string{
+		"cr ", "cr:", "change request", "daftar pekerjaan", "## ",
+		"implement", "integrasi", "tambahkan", "perbaiki", "ubah",
+		"go.mod", ".go", ".ts", ".js", ".py",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
 // HeuristicRoute is "mini JEV": an offline keyword router used when the
 // remote JEV classifier is unavailable (no API key, endpoint errors, or
 // backing off). It scores keyword hits per category — English and
@@ -1018,6 +1042,9 @@ func (r *Router) Route(ctx context.Context, prompt string, allTools []llm.ToolDe
 // tools (coordination + computer-use) and explicitly cited tools behave
 // exactly like the remote path. Returns the routed tools and the category.
 func HeuristicRoute(prompt string, allTools []llm.ToolDefinition) ([]llm.ToolDefinition, string) {
+	if isBroadEngineeringPrompt(prompt) {
+		return filterToolsByCategory("all", prompt, allTools), "all"
+	}
 	// An explicit tool citation is the strongest signal there is.
 	if mentioned := explicitToolMentions(prompt, allTools); len(mentioned) > 0 {
 		return mentioned, "explicit-mention"

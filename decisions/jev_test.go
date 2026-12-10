@@ -300,10 +300,22 @@ func TestHeuristicRoute(t *testing.T) {
 		{Function: llm.FunctionSpec{Name: "git_status"}},
 	}
 
-	// Explicit tool citation wins over everything.
+	// Explicit tool citation wins over everything on short direct tool calls.
 	got, cat := HeuristicRoute("Call the computer_screenshot tool now.", all)
 	if cat != "explicit-mention" || len(got) != 1 {
 		t.Fatalf("explicit mention: cat=%q got=%v", cat, got)
+	}
+
+	// Broad CR / multi-step spec mentioning tool names must NOT narrow to explicit-mention/execute.
+	crPrompt := "# CR Update: Bump RakitKode & Integrasi UI Job Timer\n## Daftar Pekerjaan\n1. Update go.mod and run go test\n2. Ensure task_output, task_list, task_stop and `schedule` work in app/native/pkg/ui"
+	allWithEdit := append(append([]llm.ToolDefinition{}, all...),
+		llm.ToolDefinition{Function: llm.FunctionSpec{Name: "edit"}},
+		llm.ToolDefinition{Function: llm.FunctionSpec{Name: "task_output"}},
+		llm.ToolDefinition{Function: llm.FunctionSpec{Name: "schedule"}},
+	)
+	gotCR, catCR := HeuristicRoute(crPrompt, allWithEdit)
+	if catCR != "all" || len(gotCR) != len(allWithEdit) {
+		t.Fatalf("broad CR prompt must keep all tools, got cat=%q len=%d (want %d)", catCR, len(gotCR), len(allWithEdit))
 	}
 
 	// Screen intent keeps everything (computer + browser tools).

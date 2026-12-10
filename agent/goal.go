@@ -219,6 +219,24 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		}
 	}
 
+	// Structured CR / multi-line engineering spec (e.g. "# CR Update: ...", "## Daftar Pekerjaan")
+	if !isAction && strings.Contains(lower, "\n") {
+		hasCRHeader := strings.Contains(lower, "cr update") ||
+			strings.Contains(lower, "change request") ||
+			strings.Contains(lower, "daftar pekerjaan") ||
+			strings.Contains(lower, "scope ")
+		hasImplVerb := false
+		for _, v := range []string{"implement", "integrasi", "tambahkan", "perbaiki", "ubah", "bump", "update ", "buatkan", "refactor"} {
+			if strings.Contains(lower, v) {
+				hasImplVerb = true
+				break
+			}
+		}
+		if hasCRHeader && hasImplVerb {
+			isAction = true
+		}
+	}
+
 	if !isAction {
 		return false, "", 0
 	}
