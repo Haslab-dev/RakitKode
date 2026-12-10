@@ -502,6 +502,14 @@ func TestGoalAndPhaseOmitUpdateTasksWhenUnavailable(t *testing.T) {
 	if isGoal, _, _ := DetectGoalIntent(crPrompt); !isGoal {
 		t.Errorf("expected DetectGoalIntent to activate goal mode for structured CR Update")
 	}
+
+	portPrompt := "/skill:lutfi-mode tolong kamu cek repo mobile-asn pada branch development, dan lanjutkan kembali porting yang belum dilakukan"
+	if isGoal, _, _ := DetectGoalIntent(portPrompt); !isGoal {
+		t.Errorf("expected DetectGoalIntent to activate goal mode for skill-prefixed porting prompt")
+	}
+	if tier := ClassifyTaskTier(portPrompt, "read", false, false); tier != "reasoning" {
+		t.Errorf("expected ClassifyTaskTier to route porting prompt to reasoning, got %q", tier)
+	}
 }
 
 func TestHandleGoalTurnEndStopsOnEvaluatorError(t *testing.T) {

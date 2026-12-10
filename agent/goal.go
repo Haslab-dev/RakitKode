@@ -185,9 +185,18 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		}
 	}
 
-	// Strippable polite prefixes before checking action verbs
+	// Strip leading slash-skill / mention tokens (e.g. "/skill:lutfi-mode ...")
 	candidate := lower
-	for _, prefix := range []string{"tolong bantu ", "tolong dong ", "tolong ", "bantu ", "mohon ", "please help ", "please "} {
+	for strings.HasPrefix(candidate, "/skill:") || strings.HasPrefix(candidate, "@") {
+		if sp := strings.IndexAny(candidate, " \t\n"); sp != -1 {
+			candidate = strings.TrimSpace(candidate[sp+1:])
+		} else {
+			break
+		}
+	}
+
+	// Strippable polite prefixes before checking action verbs
+	for _, prefix := range []string{"tolong bantu ", "tolong dong ", "tolong kamu ", "tolong ", "bantu ", "mohon ", "please help ", "please "} {
 		if strings.HasPrefix(candidate, prefix) {
 			candidate = strings.TrimPrefix(candidate, prefix)
 			break
@@ -199,8 +208,8 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		"fix", "perbaiki", "bikin", "buatkan", "buat", "implementasikan", "implement",
 		"selesaikan", "tuntaskan", "bereskan", "refactor", "rapikan", "optimalkan",
 		"solve", "debug", "repair", "resolve", "make tests pass", "clean up", "rewrite",
-		"port", "integrate", "tambahkan", "tambah", "add", "update", "ubah", "ganti",
-		"modify", "setup", "configure", "pasang", "install",
+		"port", "porting", "integrate", "tambahkan", "tambah", "add", "update", "ubah", "ganti",
+		"modify", "setup", "configure", "pasang", "install", "kerjakan", "lanjutkan",
 	}
 
 	isAction := false
@@ -208,6 +217,14 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		if strings.HasPrefix(candidate, act+" ") || candidate == act {
 			isAction = true
 			break
+		}
+	}
+	if !isAction {
+		for _, compound := range []string{"lanjutkan ", "kerjakan", "porting "} {
+			if strings.Contains(candidate, compound) {
+				isAction = true
+				break
+			}
 		}
 	}
 

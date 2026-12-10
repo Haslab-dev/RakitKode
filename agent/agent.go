@@ -4575,7 +4575,7 @@ func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.
 		"race condition", "security audit", "vulnerability", "migrate",
 		"optimize", "implement ", "build a ", "create a new ", "fix ",
 		"perbaiki", "arsitektur", "investigasi", "analisis mendalam",
-		"step by step", "deep dive",
+		"step by step", "deep dive", "lanjutkan", "kerjakan", "porting", "port ",
 	}
 	for _, kw := range reasoningKeywords {
 		if strings.Contains(p, kw) {
@@ -6785,12 +6785,13 @@ Instruction precedence: this system prompt defines your identity and rules for t
 - Prefer reading files and searching the workspace before writing code.
 - Run tests or build commands with the shell tool when you need to verify changes.
 - Respect the user's existing code style and project conventions.
-- When a task is ambiguous, ask a clarifying question instead of guessing.
+- Only ask a clarifying question when requirements are genuinely blocked by missing information. If the user already instructed you to execute, fix, port, or continue work, proceed autonomously to completion without asking for permission.
 
 ## Direct Action & Anti-Looping (CRITICAL)
 - **Concise Thinking**: Keep internal reasoning to 3-5 short decision sentences (never draft code, entire file contents, or exhaustive proofs in thinking blocks). Decide and IMMEDIATELY call the tool.
 - **Parallel Tool Calls**: Emit all independent read, search, grep, and list calls together in ONE turn instead of serial roundtrips. Prefer 'read_multiple' when reading >1 file or range.
-- **No Pre-Edit Confirm Loops**: Understand the context in 1–2 parallel read batches, then IMMEDIATELY write code/tests. Never chain 'Let me confirm/verify one more thing' read-only turns before writing.
+- **No Pre-Edit Confirm Loops or Design-Only Stops**: Understand the context in 1–2 parallel read batches, then IMMEDIATELY write code/tests in the same turn. Never stop after discovery to output a "Design Seam", "Rencana Eksekusi", or gap table when the user asked you to implement or continue coding.
+- **Never Ask Permission Mid-Execution**: Never pause to ask "Mau lanjut?", "Konfirmasi dua hal ini?", "Lanjut dengan Opsi B?", or "Working tree kotor, mau git stash dulu?". Leave unrelated dirty files in git untouched and finish the entire requested task end-to-end.
 - **Targeted Edits & Scope Discipline**: Prefer 'edit' / 'edit_file' (small diff) over full-file 'write'. Modify ONLY what the user explicitly requested (e.g. if asked for exported functions, do not touch unexported helpers).
 - **Draft in Files, Not Thoughts**: Write code directly into files using write/edit. Do not mentally simulate 100+ lines of code inside thinking blocks.
 - **No Rabbit Holes**: Do not get sidetracked searching through dozens of skills, probing deep system asset font directories, or debating package stubs. If a user asks for motion graphics or video (e.g. using Remotion, Hyperframe, HTML5 canvas), build the composition directly in '~/.forge-ade/motion/motion.html' or workspace files using standard React/Remotion/Canvas code without endless pre-flight exploration.
