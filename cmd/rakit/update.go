@@ -141,7 +141,7 @@ func runSelfUpdate(
 		}
 	}()
 
-	gotSHA, err := downloadAndHash(ctx, client, assetURL, tmpFile)
+	gotSHA, err := downloadAndHash(ctx, client, assetURL, tmpFile, out)
 	if closeErr := tmpFile.Close(); closeErr != nil && err == nil {
 		err = closeErr
 	}
@@ -221,7 +221,7 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumURL, 
 	return "", sc.Err()
 }
 
-func downloadAndHash(ctx context.Context, client *http.Client, url string, dst io.Writer) (string, error) {
+func downloadAndHash(ctx context.Context, client *http.Client, url string, dst io.Writer, out io.Writer) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -236,10 +236,41 @@ func downloadAndHash(ctx context.Context, client *http.Client, url string, dst i
 		return "", fmt.Errorf("download failed (%d) for %s", resp.StatusCode, url)
 	}
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(dst, h), resp.Body); err != nil {
+	pw := &progressWriter{total: resp.ContentLength, out: out}
+	_, err = io.Copy(io.MultiWriter(dst, h, pw), resp.Body)
+	pw.finish()
+	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type progressWriter struct {
+	total   int64
+	written int64
+	last    time.Time
+	out     io.Writer
+	printed bool
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.written += int64(len(b))
+	if p.out != nil && p.total > 0 && time.Since(p.last) >= 150*time.Millisecond {
+		p.last = time.Now()
+		pct := float64(p.written) * 100 / float64(p.total)
+		if pct > 100 {
+			pct = 100
+		}
+		fmt.Fprintf(p.out, "\r  progress: %5.1f%% (%.1f / %.1f MB)", pct, float64(p.written)/(1024*1024), float64(p.total)/(1024*1024))
+		p.printed = true
+	}
+	return len(b), nil
+}
+
+func (p *progressWriter) finish() {
+	if p.printed && p.out != nil {
+		fmt.Fprintf(p.out, "\r  progress: 100.0%% (%.1f / %.1f MB)\n", float64(p.written)/(1024*1024), float64(p.total)/(1024*1024))
+	}
 }
 
 func replaceExecutable(tmpPath, exePath, goos string) error {

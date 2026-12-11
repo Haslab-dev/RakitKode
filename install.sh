@@ -15,9 +15,13 @@ need_cmd() {
 
 need_cmd uname
 if command -v curl >/dev/null 2>&1; then
-  FETCH="curl -fsSL"
+  FETCH="curl -fL --progress-bar"
 elif command -v wget >/dev/null 2>&1; then
-  FETCH="wget -qO-"
+  if wget --help 2>&1 | grep -q -- '--show-progress'; then
+    FETCH="wget -q --show-progress -O-"
+  else
+    FETCH="wget -qO-"
+  fi
 else
   echo "Error: curl or wget is required." >&2
   exit 1
