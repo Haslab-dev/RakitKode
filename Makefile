@@ -5,7 +5,7 @@ GOPATH ?= $(shell go env GOPATH)
 
 export CGO_ENABLED := 0
 
-.PHONY: all build run install test vet fmt check clean
+.PHONY: all build run install release test vet fmt check clean
 
 all: build
 
@@ -18,6 +18,17 @@ run: build
 
 install: build
 	install -m 0755 $(BINARY) $(GOPATH)/bin/rakit
+
+release:
+	@mkdir -p dist
+	@for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do \
+		GOOS="$${target%/*}"; GOARCH="$${target#*/}"; EXT=""; \
+		if [ "$$GOOS" = "windows" ]; then EXT=".exe"; fi; \
+		OUT="dist/rakit-$${GOOS}-$${GOARCH}$${EXT}"; \
+		echo "Building $$OUT (version=$(VERSION))..."; \
+		GOOS="$$GOOS" GOARCH="$$GOARCH" go build -ldflags "$(LDFLAGS)" -o "$$OUT" ./cmd/rakit || exit 1; \
+	done
+	@cd dist && shasum -a 256 rakit-* > checksums.txt
 
 test:
 	go test ./...
@@ -36,4 +47,4 @@ check:
 	go test ./...
 
 clean:
-	rm -rf bin
+	rm -rf bin dist
