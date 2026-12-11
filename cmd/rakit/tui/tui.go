@@ -536,10 +536,10 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "n":
 			m.respondApproval(false, false)
 			m.appendBlock(toolDotErrStyle.Render("  ✗ denied"))
-		case "esc", "ctrl+c":
+		case "esc":
 			m.respondApproval(false, false)
 			m.appendBlock(toolDotErrStyle.Render("  ✗ denied (esc)"))
-		case "ctrl+d":
+		case "ctrl+c", "ctrl+d":
 			return true, tea.Quit
 		}
 		return true, nil
@@ -569,6 +569,8 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			m.picker.open = false
 			m.textarea.Reset()
 			return true, nil
+		case "ctrl+c", "ctrl+d":
+			return true, tea.Quit
 		case "enter":
 			model := m.pickerSelection()
 			m.pickerOpen = false
@@ -795,20 +797,27 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, tea.Quit
 	case "esc":
 		switch {
-		case m.busy && !m.cancelRequested:
-			// Esc interrupts the running turn first.
-			m.cancelRequested = true
-			m.status = "cancelling… (esc again quits)"
-			if m.mgr != nil {
-				m.mgr.StopTurn(m.sessionID)
+		case m.busy:
+			if !m.cancelRequested {
+				m.cancelRequested = true
+				m.status = "stopping… (ctrl+c to exit)"
+				if m.mgr != nil {
+					m.mgr.StopTurn(m.sessionID)
+				}
 			}
 		case m.menuOpen:
 			m.menuOpen = false
 			m.textarea.Reset()
-		case m.textarea.Value() != "":
+		case m.blockCursorActive:
+			m.blockCursorActive = false
+			m.blockCursor = -1
+			m.refreshViewport()
+		case m.textarea.Value() != "" || len(m.attachedImages) > 0 || len(m.pastedChunks) > 0:
 			m.textarea.Reset()
-		default:
-			return true, tea.Quit
+			m.attachedImages = nil
+			m.pastedChunks = nil
+			m.pastedSeq = 0
+			m.syncLayout()
 		}
 		return true, nil
 	case "enter":
