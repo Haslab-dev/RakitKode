@@ -31,27 +31,27 @@ var (
 			Foreground(lipgloss.Color("212"))
 
 	statusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("243"))
+			Foreground(lipgloss.Color("#6e738d"))
 
 	userStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("39")).
+			Foreground(lipgloss.Color("#8aadf4")).
 			Bold(true)
 
 	reasoningStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("240")).
+			Foreground(lipgloss.Color("#6e738d")).
 			Italic(true)
 
 	toolStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("179"))
+			Foreground(lipgloss.Color("#eed49f"))
 
 	toolErrStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("174"))
+			Foreground(lipgloss.Color("#ed8796"))
 
 	mcpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("176"))
+			Foreground(lipgloss.Color("#c6a0f6"))
 
 	errorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("203")).
+			Foreground(lipgloss.Color("#ed8796")).
 			Bold(true)
 
 	borderStyle = lipgloss.NewStyle().

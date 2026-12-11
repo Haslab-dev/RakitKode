@@ -1424,11 +1424,27 @@ func (m Model) renderFooterBox() string {
 	if bar := m.renderAttachmentBar(); bar != "" {
 		input = lipgloss.JoinVertical(lipgloss.Left, bar, input)
 	}
+	mode := "build"
+	if m.eng != nil {
+		mode = m.eng.PermissionModeFor(m.sessionID)
+	}
+	modeTitle := strings.ToUpper(mode[:1]) + mode[1:]
+	eff, _ := m.effortAndThinkingLabel()
+	metaParts := []string{
+		userStyle.Render(modeTitle),
+		modelPillStyle.Render(m.modelLabel()),
+	}
+	if eff != "" {
+		metaParts = append(metaParts, toolStyle.Render(eff))
+	}
+	metaLine := strings.Join(metaParts, statusStyle.Render(" · "))
+	inner := lipgloss.JoinVertical(lipgloss.Left, input, metaLine)
+
 	boxW := m.mainWidth() - 2
 	if boxW < 24 {
 		boxW = 24
 	}
-	return m.inputBorderStyle().Width(boxW).Render(input)
+	return m.inputBorderStyle().Width(boxW).Render(inner)
 }
 
 // syncLayout sizes the input and the transcript viewport from the current
@@ -1535,15 +1551,19 @@ func (m *Model) overlayHeight() int {
 // inputBorderStyle returns the dynamic border styling for the input box
 // reflecting the agent's live interaction state.
 func (m Model) inputBorderStyle() lipgloss.Style {
+	base := lipgloss.NewStyle().
+		Background(lipgloss.Color("#24273a")).
+		Border(lipgloss.ThickBorder(), false, false, false, true).
+		Padding(0, 1)
 	switch {
 	case m.cancelRequested:
-		return borderCancelStyle
+		return base.BorderForeground(lipgloss.Color("#ed8796"))
 	case m.busy:
-		pulseColors := []string{"#A78BFA", "#818CF8", "#38BDF8", "#5EEAD4", "#38BDF8", "#818CF8"}
+		pulseColors := []string{"#c6a0f6", "#8aadf4", "#7dc4e4", "#8bd5ca", "#7dc4e4", "#8aadf4"}
 		c := pulseColors[(m.tick/3)%len(pulseColors)]
-		return borderBusyStyle.BorderForeground(lipgloss.Color(c))
+		return base.BorderForeground(lipgloss.Color(c))
 	default:
-		return borderFocusStyle
+		return base.BorderForeground(lipgloss.Color("#8aadf4"))
 	}
 }
 
