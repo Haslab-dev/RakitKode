@@ -3,7 +3,6 @@ set -eu
 
 REPO="Haslab-dev/RakitKode"
 BIN_NAME="rakit"
-INSTALL_DIR="${RAKIT_INSTALL_DIR:-/usr/local/bin}"
 VERSION="${RAKIT_VERSION:-latest}"
 
 need_cmd() {
@@ -69,10 +68,25 @@ if ! $FETCH "$URL" > "$TMP_FILE"; then
 fi
 chmod +x "$TMP_FILE"
 
+pick_install_dir() {
+  if [ -n "${RAKIT_INSTALL_DIR:-}" ]; then
+    echo "$RAKIT_INSTALL_DIR"
+    return
+  fi
+  for dir in /usr/local/bin /opt/homebrew/bin "$HOME/homebrew/bin" "$HOME/.local/bin" "$HOME/bin" "$HOME/go/bin"; do
+    if [ -d "$dir" ] && [ -w "$dir" ]; then
+      echo "$dir"
+      return
+    fi
+  done
+  echo "$HOME/.local/bin"
+}
+
+INSTALL_DIR="$(pick_install_dir)"
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [ -w "$INSTALL_DIR" ]; then
   mv "$TMP_FILE" "${INSTALL_DIR}/${BIN_NAME}"
-elif command -v sudo >/dev/null 2>&1; then
+elif [ "${RAKIT_USE_SUDO:-0}" = "1" ] && command -v sudo >/dev/null 2>&1; then
   echo "Installing to ${INSTALL_DIR}/${BIN_NAME} (sudo required)..."
   sudo mkdir -p "$INSTALL_DIR"
   sudo mv "$TMP_FILE" "${INSTALL_DIR}/${BIN_NAME}"
@@ -85,8 +99,26 @@ else
 fi
 
 echo "Installed ${BIN_NAME} to ${INSTALL_DIR}/${BIN_NAME}"
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
+    SHELL_NAME="$(basename "${SHELL:-}")"
+    RC_FILE="$HOME/.profile"
+    if [ "$SHELL_NAME" = "zsh" ]; then
+      RC_FILE="$HOME/.zshrc"
+    elif [ "$SHELL_NAME" = "bash" ]; then
+      RC_FILE="$HOME/.bashrc"
+    fi
+    if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE" 2>/dev/null; then
+      printf '\n%s\n' "$LINE" >> "$RC_FILE"
+      echo "Added $INSTALL_DIR to $RC_FILE (run: source $RC_FILE)"
+    fi
+    ;;
+esac
+
 if command -v "$BIN_NAME" >/dev/null 2>&1; then
   "$BIN_NAME" version || true
 else
-  echo "Add ${INSTALL_DIR} to your PATH to run '${BIN_NAME}' globally."
+  "${INSTALL_DIR}/${BIN_NAME}" version || true
 fi
