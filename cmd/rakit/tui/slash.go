@@ -3,7 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -86,7 +89,7 @@ var slashCommands = []command{
 	},
 	{
 		name:        "/mcp",
-		description: "MCP servers: interactive manager, or /mcp [add|on|off|reconnect|list]",
+		description: "MCP servers: interactive manager, or /mcp [add|import|on|off|reconnect|list]",
 		action:      actionMCP,
 	},
 	{
@@ -166,7 +169,7 @@ var slashCommands = []command{
 	},
 	{
 		name:        "/skills",
-		description: "skills browser & installer: /skills [install <url|path> | <name>]",
+		description: "skills browser & installer: /skills [install <url|path>|import [source]|<name>]",
 		action:      actionSkills,
 	},
 	{
@@ -1058,6 +1061,13 @@ func actionSkills(m *Model) ([]string, tea.Cmd) {
 		}
 		return skillLines(m, ""), nil
 	}
+	if strings.ToLower(args[0]) == "import" {
+		srcFilter := "all"
+		if len(args) > 1 {
+			srcFilter = strings.ToLower(strings.TrimSpace(args[1]))
+		}
+		return m.importExternalSkills(srcFilter), nil
+	}
 	if strings.ToLower(args[0]) == "install" {
 		if len(args) < 2 {
 			m.openSkillsWizard()
@@ -1157,6 +1167,43 @@ func actionMCP(m *Model) ([]string, tea.Cmd) {
 		m.mcpWiz.parsed = parsed
 		m.mcpWiz.mode = mcpModePreview
 		return nil, nil
+	case args[0] == "import":
+		if m.eng.MCP() == nil {
+			return []string{errorStyle.Render("MCP manager unavailable")}, nil
+		}
+		src := mcp.SourceAll
+		if len(args) > 1 {
+			switch strings.ToLower(strings.TrimSpace(args[1])) {
+			case "claude":
+				src = mcp.SourceClaude
+			case "opencode":
+				src = mcp.SourceOpenCode
+			case "codex":
+				src = mcp.SourceCodex
+			case "all":
+				src = mcp.SourceAll
+			default:
+				return []string{errorStyle.Render("unknown source " + args[1] + " — use claude|opencode|codex|all")}, nil
+			}
+		}
+		rep, err := m.eng.MCP().ImportFromExternalAgents(src, "", m.eng.Workspace())
+		if err != nil {
+			return []string{errorStyle.Render("import MCP failed: " + err.Error())}, nil
+		}
+		out := []string{headerStyle.Render("mcp import (" + string(src) + ")")}
+		if len(rep.Imported) == 0 && len(rep.Skipped) == 0 {
+			return append(out, statusStyle.Render("  no external MCP servers found in Claude Code / OpenCode / Codex")), nil
+		}
+		if len(rep.Imported) > 0 {
+			out = append(out, toolDotOKStyle.Render(fmt.Sprintf("  ✓ imported %d: %s", len(rep.Imported), strings.Join(rep.Imported, ", "))))
+		}
+		if len(rep.Skipped) > 0 {
+			out = append(out, statusStyle.Render(fmt.Sprintf("  • skipped %d duplicate(s): %s", len(rep.Skipped), strings.Join(rep.Skipped, ", "))))
+		}
+		if len(rep.Imported) > 0 {
+			return out, m.mcpReconnectCmd()
+		}
+		return out, nil
 	case len(args) >= 1 && args[0] == "reconnect":
 		return []string{statusStyle.Render("reconnecting mcp servers…")}, m.mcpReconnectCmd()
 	case len(args) >= 2 && (args[0] == "on" || args[0] == "off"):
@@ -1652,4 +1699,114 @@ func truncate(s string, n int) string {
 		return string(runes[:n]) + "…"
 	}
 	return s
+}
+
+func (m *Model) importExternalSkills(source string) []string {
+	if m.eng == nil {
+		return []string{errorStyle.Render("no engine attached")}
+	}
+	userHome, _ := os.UserHomeDir()
+	ws := m.eng.Workspace()
+	var dirs []string
+	if source == "" || source == "all" || source == "claude" {
+		dirs = append(dirs, filepath.Join(userHome, ".claude", "skills"))
+		if ws != "" {
+			dirs = append(dirs, filepath.Join(ws, ".claude", "skills"))
+		}
+	}
+	if source == "" || source == "all" || source == "opencode" {
+		dirs = append(dirs, filepath.Join(userHome, ".config", "opencode", "skills"), filepath.Join(userHome, ".opencode", "skills"))
+		if ws != "" {
+			dirs = append(dirs, filepath.Join(ws, ".opencode", "skills"))
+		}
+	}
+	if source == "" || source == "all" || source == "codex" {
+		dirs = append(dirs, filepath.Join(userHome, ".codex", "skills"))
+		if ws != "" {
+			dirs = append(dirs, filepath.Join(ws, ".codex", "skills"))
+		}
+	}
+
+	dstRoot := filepath.Join(m.eng.Home(), "skills")
+	_ = os.MkdirAll(dstRoot, 0o755)
+	existing := map[string]bool{}
+	for _, s := range m.eng.Skills() {
+		existing[strings.ToLower(strings.TrimSpace(s.Name))] = true
+	}
+	if entries, err := os.ReadDir(dstRoot); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				existing[strings.ToLower(e.Name())] = true
+			}
+		}
+	}
+
+	var imported, skipped []string
+	for _, srcDir := range dirs {
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			skillMD := filepath.Join(srcDir, name, "SKILL.md")
+			if _, err := os.Stat(skillMD); err != nil {
+				continue
+			}
+			key := strings.ToLower(name)
+			if existing[key] {
+				skipped = append(skipped, name)
+				continue
+			}
+			if err := copySkillTree(filepath.Join(srcDir, name), filepath.Join(dstRoot, name)); err != nil {
+				continue
+			}
+			existing[key] = true
+			imported = append(imported, name)
+		}
+	}
+
+	out := []string{headerStyle.Render("skills import (" + source + ")")}
+	if len(imported) == 0 && len(skipped) == 0 {
+		return append(out, statusStyle.Render("  no external skills found in Claude Code / OpenCode / Codex"))
+	}
+	if len(imported) > 0 {
+		m.refreshEnvCache()
+		out = append(out, toolDotOKStyle.Render(fmt.Sprintf("  ✓ imported %d: %s", len(imported), strings.Join(imported, ", "))))
+	}
+	if len(skipped) > 0 {
+		out = append(out, statusStyle.Render(fmt.Sprintf("  • skipped %d duplicate(s): %s", len(skipped), strings.Join(skipped, ", "))))
+	}
+	return out
+}
+
+func copySkillTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
 }
