@@ -510,7 +510,7 @@ func (e *Engine) Workspace() string { return e.workspace }
 
 // ErrNoProvider is returned by Run when no provider profile or environment
 // API key is available.
-var ErrNoProvider = errors.New("no LLM provider configured: run `rakit import`, set an API key env var (e.g. OPENAI_API_KEY), or add a profile under the home dir")
+var ErrNoProvider = errors.New("no LLM provider configured: run `rakit setup` (or `rakit import` / set an API key env var like OPENAI_API_KEY)")
 
 // Run executes one headless turn in a throwaway session and returns the
 // assistant's final text. Mutating tool calls are auto-approved only when

@@ -38,6 +38,7 @@ Usage:
   rakit benchmark [flags]         benchmark local small model vs Jev API
   rakit agentconfig               generate coding-agent configs from this engine config
   rakit import                    pull providers/MCP/skills from ~/.forge-ade
+  rakit setup                     interactive LLM provider onboarding wizard
   rakit update                    update rakit binary to the latest GitHub release
   rakit upgrade                   alias for rakit update
   rakit version                   print version
@@ -90,6 +91,8 @@ func run(args []string) int {
 		return cmdAgentConfig(args[1:])
 	case "import":
 		return cmdImport(args[1:])
+	case "setup", "onboard", "login":
+		return cmdSetup(args[1:])
 	case "update", "upgrade":
 		return cmdUpdate(args[1:])
 	case "version", "--version", "-v":
@@ -186,8 +189,19 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	if !e.HasProvider() {
-		fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
-		return 1
+		if err := runOnboarding(e.Home(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
+		e, err = newEngine(f)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", err)
+			return 1
+		}
+		if !e.HasProvider() {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -393,8 +407,19 @@ func cmdInteractive(args []string) int {
 		return 1
 	}
 	if !e.HasProvider() {
-		fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
-		return 1
+		if err := runOnboarding(e.Home(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
+		e, err = newEngine(f)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", err)
+			return 1
+		}
+		if !e.HasProvider() {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
 	}
 
 	sess, err := e.Manager().CreateSession("rakit interactive", agent.RoleCoding, e.Workspace())
@@ -463,8 +488,19 @@ func cmdTUI(args []string) int {
 		return 1
 	}
 	if !e.HasProvider() {
-		fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
-		return 1
+		if err := runOnboarding(e.Home(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
+		e, err = newEngine(f)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rakit:", err)
+			return 1
+		}
+		if !e.HasProvider() {
+			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
+			return 1
+		}
 	}
 
 	sessID := f.session
