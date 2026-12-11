@@ -43,6 +43,7 @@ func (m *Model) openModelPicker(query string) {
 	m.picker.items = m.catalogModels()
 	m.picker.sel = 0
 	m.picker.open = true
+	m.pickerOpen = true
 	m.filterModelPicker(query)
 }
 

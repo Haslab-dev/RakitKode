@@ -378,11 +378,18 @@ func (m Model) renderAttachmentBar() string {
 	return strings.Join(pills, " ")
 }
 
+func blockPlainText(b block) string {
+	if b.rendered != "" {
+		return strings.TrimSpace(stripAnsi(b.rendered))
+	}
+	return strings.TrimSpace(b.content)
+}
+
 func (m Model) selectedOrLastText() (string, string) {
 	if m.blockCursorActive && m.blockCursor >= 0 && m.blockCursor < len(m.transcript) {
 		b := m.transcript[m.blockCursor]
-		if strings.TrimSpace(b.content) != "" {
-			return b.content, "selected block"
+		if txt := blockPlainText(b); txt != "" {
+			return txt, "selected block"
 		}
 	}
 	return m.lastAssistantText(), "last response"
@@ -392,7 +399,7 @@ func (m Model) lastAssistantText() string {
 	for i := len(m.transcript) - 1; i >= 0; i-- {
 		b := m.transcript[i]
 		if b.kind == blockText && strings.TrimSpace(b.content) != "" {
-			return b.content
+			return blockPlainText(b)
 		}
 	}
 	return ""

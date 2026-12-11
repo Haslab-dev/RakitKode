@@ -273,6 +273,7 @@ func (m *Model) menuEnter(key string) tea.Cmd {
 			m.textarea.SetValue(chosen + " ")
 			if chosen == "/model" {
 				m.openModelPicker("")
+				m.syncLayout()
 			}
 		}
 		return nil

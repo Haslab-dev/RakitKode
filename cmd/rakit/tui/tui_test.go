@@ -356,6 +356,22 @@ func TestSlashMenuEnterExecutesHighlightedCommand(t *testing.T) {
 	if !foundHelp {
 		t.Fatalf("expected pressing enter on highlighted /help (while textarea had /mode) to run /help, not /mode")
 	}
+
+	// Also verify arrow down in /mo menu moves highlight to /model and enter opens picker.
+	m2 := resize(newTestModel(t), 100, 30)
+	m2.textarea.SetValue("/mo")
+	m2.openSlashMenu("mo")
+	if len(m2.menuItems) < 2 {
+		t.Fatalf("expected >= 2 items for /mo, got %+v", m2.menuItems)
+	}
+	handled, _ := m2.interceptKey(tea.KeyPressMsg{Code: tea.KeyDown})
+	if !handled || m2.menuSelected != 1 {
+		t.Fatalf("expected KeyDown to move menuSelected to 1, got handled=%v sel=%d", handled, m2.menuSelected)
+	}
+	_ = m2.menuEnter("enter")
+	if !m2.pickerOpen {
+		t.Fatalf("expected pressing enter on /model to open model picker (pickerOpen=true)")
+	}
 }
 
 func TestNewSlashCommandsWithoutEngine(t *testing.T) {
