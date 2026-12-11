@@ -969,7 +969,7 @@ func (m *Model) submit() tea.Cmd {
 		// Keep the turn alive and steer it instead of discarding the draft.
 		if m.mgr != nil {
 			if err := m.mgr.SteerMessage(m.sessionID, value); err == nil {
-				m.appendBlock(userStyle.Render("↳ steer ") + value)
+				m.appendBlock(userStyle.Render("↳ steer ") + sanitizeUserText(value))
 				m.textarea.Reset()
 				m.textarea.Focus()
 				m.status = "steering current turn"
@@ -984,7 +984,7 @@ func (m *Model) submit() tea.Cmd {
 	for _, img := range m.attachedImages {
 		mentions = append(mentions, img)
 	}
-	displayValue := value
+	displayValue := sanitizeUserText(value)
 	if len(m.attachedImages) > 0 {
 		displayValue += " " + m.renderAttachmentBar()
 	}

@@ -538,6 +538,14 @@ func (m *Model) renderBlock(i int) string {
 		return m.plainWrap(b.content)
 	case blockTool:
 		return m.renderToolBlock(i)
+	case blockPlain:
+		w := m.markdownWidth()
+		if b.rendered != "" && b.renderedWidth == w {
+			return b.rendered
+		}
+		b.rendered = wrapPlainText(b.content, w)
+		b.renderedWidth = w
+		return b.rendered
 	default:
 		return b.content
 	}
@@ -747,6 +755,90 @@ func (m *Model) plainWrap(s string) string {
 	return strings.Join(out, "\n")
 }
 
+// sanitizeUserText normalizes line endings, expands tabs, and strips raw ANSI
+// sequences so pasted terminal text cannot corrupt transcript layout or bleed
+// background styles into the sidebar.
+func sanitizeUserText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = stripAnsi(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\t", "  ")
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = strings.TrimRight(ln, " ")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// wrapPlainText wraps plain or ANSI-prefixed transcript lines at word
+// boundaries to fit within width without adding trailing spaces or breaking
+// mid-word unless a single token exceeds width.
+func wrapPlainText(s string, width int) string {
+	if width <= 0 || s == "" {
+		return s
+	}
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimRight(line, " ")
+		if lipgloss.Width(line) <= width {
+			out = append(out, line)
+			continue
+		}
+		words := strings.Split(line, " ")
+		cur := ""
+		curW := 0
+		for _, word := range words {
+			ww := lipgloss.Width(word)
+			if cur == "" {
+				if ww <= width {
+					cur = word
+					curW = ww
+					continue
+				}
+				// Hard-split a single oversized plain token.
+				if !strings.Contains(word, "\x1b") {
+					runes := []rune(word)
+					for len(runes) > width {
+						out = append(out, string(runes[:width]))
+						runes = runes[width:]
+					}
+					cur = string(runes)
+					curW = lipgloss.Width(cur)
+					continue
+				}
+				cur = word
+				curW = ww
+				continue
+			}
+			if curW+1+ww <= width {
+				cur += " " + word
+				curW += 1 + ww
+			} else {
+				out = append(out, cur)
+				if ww <= width || strings.Contains(word, "\x1b") {
+					cur = word
+					curW = ww
+				} else {
+					runes := []rune(word)
+					for len(runes) > width {
+						out = append(out, string(runes[:width]))
+						runes = runes[width:]
+					}
+					cur = string(runes)
+					curW = lipgloss.Width(cur)
+				}
+			}
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // truncateWidth clips one line to the preview width.
 func (m *Model) truncateWidth(s string) string {
 	runes := []rune(s)
@@ -826,7 +918,7 @@ func (m *Model) hydrateTranscript() {
 		case "user":
 			for _, b := range msg.Content {
 				if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-					m.appendBlock(userStyle.Render("❯ ") + b.Text)
+					m.appendBlock(userStyle.Render("❯ ") + sanitizeUserText(b.Text))
 				}
 			}
 		case "assistant":

@@ -171,8 +171,10 @@ func (m *Model) switchSession(id string) {
 	if sess, ok := m.mgr.GetSession(id); ok {
 		m.busy = sess.State == agent.StateThinking || sess.State == agent.StateExecuting
 	}
+	m.stuckBottom = true
 	m.appendSessionHeader()
 	m.hydrateTranscript()
+	m.syncLayout()
 	m.textarea.Focus()
 }
 
