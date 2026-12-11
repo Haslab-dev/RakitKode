@@ -183,3 +183,50 @@ func TestSkillsSlashOpensWizardWithoutTimelineDump(t *testing.T) {
 		t.Fatal("expected rendered skills wizard output")
 	}
 }
+
+func TestSkillsWizard_EnterUsesSkillAndAllowsTyping(t *testing.T) {
+	e, sessID := setupTestEngineWithMCPAndSkills(t)
+	m := resize(New(e, sessID), 120, 35)
+
+	m.handleSlashInput("/skills")
+	if !m.skillsWiz.open || len(m.skillsWiz.view) == 0 {
+		t.Fatal("expected open skills wizard with items")
+	}
+	wantName := m.skillsWiz.view[0].Name
+
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Text: "enter"})
+	m2 := updated.(Model)
+	if m2.skillsWiz.open {
+		t.Fatal("expected enter on skill list to close skills wizard")
+	}
+	if m2.menuOpen {
+		t.Fatal("expected slash menu to stay closed after selecting a skill")
+	}
+	wantPrefix := "/skill:" + wantName + " "
+	if got := m2.textarea.Value(); got != wantPrefix {
+		t.Fatalf("textarea = %q, want %q", got, wantPrefix)
+	}
+}
+
+func TestSlashMenuNavigationSurvivesNonTextUpdate(t *testing.T) {
+	m := resize(newTestModel(t), 100, 30)
+
+	updated, _ := m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = updated.(Model)
+	if !m.menuOpen {
+		t.Fatal("expected '/' to open slash menu")
+	}
+
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Text: "down"})
+	m = updated.(Model)
+	if m.menuSelected != 1 {
+		t.Fatalf("expected menuSelected=1 after down, got %d", m.menuSelected)
+	}
+
+	// Simulate non-text update (e.g. cursor blink / focus): selection must NOT snap back to 0.
+	updated, _ = m.Update(tea.FocusMsg{})
+	m = updated.(Model)
+	if !m.menuOpen || m.menuSelected != 1 {
+		t.Fatalf("non-text Update reset slash menu selection: open=%v sel=%d", m.menuOpen, m.menuSelected)
+	}
+}

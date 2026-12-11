@@ -124,9 +124,23 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			return true, nil
 		case "enter":
 			if sw.sel < len(sw.view) {
+				m.useSelectedSkill(sw.view[sw.sel])
+			}
+			return true, nil
+		case "tab", "right":
+			if sw.sel < len(sw.view) {
 				sw.detailScroll = 0
 				sw.mode = skillModeDetail
 			}
+			return true, nil
+		case "p":
+			if sw.filter == "" && sw.sel < len(sw.view) {
+				sw.detailScroll = 0
+				sw.mode = skillModeDetail
+				return true, nil
+			}
+			sw.filter += msg.Text
+			m.filterSkillsWizard()
 			return true, nil
 		case "ctrl+i", "a":
 			if sw.filter == "" || key == "ctrl+i" {
@@ -182,7 +196,17 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "pgdown":
 			sw.detailScroll += 6
 			return true, nil
-		case "esc", "enter", "q":
+		case "enter":
+			if sw.sel < len(sw.view) {
+				m.useSelectedSkill(sw.view[sw.sel])
+			}
+			return true, nil
+		case "u":
+			if sw.sel < len(sw.view) {
+				m.useSelectedSkill(sw.view[sw.sel])
+			}
+			return true, nil
+		case "esc", "q", "left":
 			sw.detailScroll = 0
 			sw.mode = skillModeList
 			return true, nil
@@ -226,6 +250,19 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		}
 	}
 	return true, nil
+}
+
+func (m *Model) useSelectedSkill(s skills.Skill) {
+	m.skillsWiz.open = false
+	m.skillsWiz.mode = skillModeClosed
+	m.menuOpen = false
+	token := "/skill:" + s.Name
+	if strings.ContainsAny(s.Name, " \t") {
+		token = fmt.Sprintf("/skill:%q", s.Name)
+	}
+	m.textarea.SetValue(token + " ")
+	m.textarea.Focus()
+	m.status = "skill ready: " + s.Name + " — type your prompt"
 }
 
 func (m Model) renderSkillsWizard() string {
@@ -299,7 +336,7 @@ func (m Model) renderSkillsWizard() string {
 		if sw.statusMsg != "" {
 			rows = append(rows, toolDotOKStyle.Render("  "+truncate(sw.statusMsg, boxW-4)))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ select · type filter · enter preview · i import · a install · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ select · enter use skill · p/tab preview · type filter · i import · a install · esc close"))
 
 	case skillModeDetail:
 		if sw.sel < len(sw.view) {
@@ -342,7 +379,7 @@ func (m Model) renderSkillsWizard() string {
 				rows = append(rows, statusStyle.Render(fmt.Sprintf("  ↓ %d more lines", len(bodyLines)-end)))
 			}
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ scroll · esc/enter back"))
+		rows = append(rows, statusStyle.Render("↑/↓ scroll · enter use skill · esc back"))
 
 	case skillModeInstall:
 		rows = append(rows, headerStyle.Render("install skill (URL / GitHub / local path)"))

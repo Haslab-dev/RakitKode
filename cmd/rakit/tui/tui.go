@@ -465,39 +465,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textarea.SetValue(cleaned)
 		valueAfter = cleaned
 	}
-	if valueAfter != valueBefore && !m.stuckBottom {
-		m.viewport.GotoBottom()
-		m.stuckBottom = true
-	}
-	inModelCommand := valueAfter == "/model" || strings.HasPrefix(valueAfter, "/model ")
-	switch {
-	case inModelCommand:
-		// /model drives the interactive picker, not the command menu.
-		// Typed characters after "/model " filter the list instead of
-		// closing it.
-		m.menuOpen = false
-		query := strings.TrimSpace(strings.TrimPrefix(valueAfter, "/model"))
-		if !m.pickerOpen {
-			m.openModelPicker(query)
-			m.pickerOpen = true
-		} else {
-			m.filterModelPicker(query)
+	if valueAfter != valueBefore {
+		if !m.stuckBottom {
+			m.viewport.GotoBottom()
+			m.stuckBottom = true
 		}
-	case m.pickerOpen:
-		// Left the /model command (edited past it) — close the picker.
-		m.pickerOpen = false
-		m.picker.open = false
-	case !m.menuOpen && strings.HasPrefix(valueAfter, "/") && len(valueAfter) > len(valueBefore):
-		m.openSlashMenu(strings.TrimPrefix(valueAfter, "/"))
-	case m.menuOpen:
-		if strings.HasPrefix(valueAfter, "/") {
-			m.openSlashMenu(strings.TrimPrefix(valueAfter, "/"))
-		} else if valueAfter == "" {
+		inModelCommand := valueAfter == "/model" || strings.HasPrefix(valueAfter, "/model ")
+		inSkillMention := strings.HasPrefix(valueAfter, "/skill:") || strings.HasPrefix(valueAfter, "/skill ")
+		switch {
+		case inModelCommand:
+			// /model drives the interactive picker, not the command menu.
+			// Typed characters after "/model " filter the list instead of
+			// closing it.
 			m.menuOpen = false
+			query := strings.TrimSpace(strings.TrimPrefix(valueAfter, "/model"))
+			if !m.pickerOpen {
+				m.openModelPicker(query)
+				m.pickerOpen = true
+			} else {
+				m.filterModelPicker(query)
+			}
+		case m.pickerOpen:
+			// Left the /model command (edited past it) — close the picker.
+			m.pickerOpen = false
+			m.picker.open = false
+		case inSkillMention:
+			m.menuOpen = false
+		case !m.menuOpen && strings.HasPrefix(valueAfter, "/") && len(valueAfter) > len(valueBefore):
+			m.openSlashMenu(strings.TrimPrefix(valueAfter, "/"))
+		case m.menuOpen:
+			if strings.HasPrefix(valueAfter, "/") {
+				m.openSlashMenu(strings.TrimPrefix(valueAfter, "/"))
+			} else if valueAfter == "" {
+				m.menuOpen = false
+			}
 		}
-	}
-	if !m.menuOpen && !m.pickerOpen {
-		m.updateAtMenu()
+		if !m.menuOpen && !m.pickerOpen {
+			m.updateAtMenu()
+		}
 	}
 	if m.textarea.Height() != heightBefore || m.overlayHeight() != overlayBefore {
 		// The input grew, or a menu/picker opened, closed, or filtered:
@@ -568,6 +573,7 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			m.pickerOpen = false
 			m.picker.open = false
 			m.textarea.Reset()
+			m.syncLayout()
 			return true, nil
 		case "ctrl+c", "ctrl+d":
 			return true, tea.Quit
@@ -581,8 +587,10 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 				for _, line := range m.applyModelSwitch(model) {
 					m.appendBlock(line)
 				}
+				m.syncLayout()
 				return true, m.fetchZAIQuotaCmd()
 			}
+			m.syncLayout()
 			return true, nil
 		}
 		return false, nil
@@ -599,9 +607,12 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "esc":
 			m.menuOpen = false
 			m.textarea.Reset()
+			m.syncLayout()
 			return true, nil
 		case "enter", "tab":
-			return true, m.menuEnter(key)
+			cmd := m.menuEnter(key)
+			m.syncLayout()
+			return true, cmd
 		}
 	}
 
@@ -966,7 +977,7 @@ func (m *Model) submit() tea.Cmd {
 		return nil
 	}
 	// Slash commands execute inline regardless of turn state.
-	if strings.HasPrefix(value, "/") {
+	if strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "/skill:") && !strings.HasPrefix(value, "/skill ") {
 		m.textarea.Reset()
 		m.textarea.Focus()
 		m.menuOpen = false
