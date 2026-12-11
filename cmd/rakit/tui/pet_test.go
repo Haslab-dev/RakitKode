@@ -101,8 +101,21 @@ func TestPasteCollapseAndImageDragDropAndSelectMode(t *testing.T) {
 	if len(m.attachedImages) != 1 || m.attachedImages[0] != imgPath {
 		t.Fatalf("expected attached image %q, got %v", imgPath, m.attachedImages)
 	}
-	if bar := stripAnsi(m.renderAttachmentBar()); !strings.Contains(bar, "Screen Shot 2026.png") {
-		t.Fatalf("expected attachment bar to show image name, got %q", bar)
+	if bar := stripAnsi(m.renderAttachmentBar()); !strings.Contains(bar, "attachment_1") {
+		t.Fatalf("expected attachment bar to show attachment_1, got %q", bar)
+	}
+
+	// 1b. Pasting base64 data-URI image attaches as attachment_2 without dumping base64 into textarea.
+	b64 := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	m.handleInputPaste(b64)
+	if len(m.attachedImages) != 2 {
+		t.Fatalf("expected 2 attachments after base64 paste, got %d", len(m.attachedImages))
+	}
+	if strings.Contains(m.textarea.Value(), "iVBORw0KGgo") {
+		t.Fatalf("base64 payload must not appear in textarea")
+	}
+	if bar := stripAnsi(m.renderAttachmentBar()); !strings.Contains(bar, "attachment_2") {
+		t.Fatalf("expected attachment_2 in bar, got %q", bar)
 	}
 
 	// 2. Long multi-line paste collapses into a compact token and expands on submit.

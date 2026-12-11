@@ -750,6 +750,9 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			m.status = "✓ copied last response"
 		}
 		return true, nil
+	case "ctrl+v", "alt+v":
+		m.pasteFromOSClipboard()
+		return true, nil
 	case "ctrl+x":
 		if len(m.attachedImages) > 0 {
 			m.attachedImages = nil

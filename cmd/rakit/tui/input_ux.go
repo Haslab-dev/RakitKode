@@ -156,19 +156,20 @@ func extractDroppedPaths(raw string) (images []string, files []string) {
 	return images, files
 }
 
-// handleInputPaste processes pasted text, handling dragged-and-dropped images/files
-// and collapsing long multi-line pastes into compact [Pasted text #N +M lines] tokens.
+// handleInputPaste processes pasted text, handling base64/data-URI images,
+// dragged-and-dropped images/files, and collapsing long multi-line pastes
+// into compact [Pasted text #N +M lines] tokens.
 func (m *Model) handleInputPaste(raw string) {
+	if m.decodeAndAttachBase64Image(raw) {
+		m.syncLayout()
+		return
+	}
 	if imgs, files := extractDroppedPaths(raw); len(imgs) > 0 || len(files) > 0 {
 		for _, img := range imgs {
 			m.addImageAttachment(img)
 		}
-		if len(files) > 0 {
-			var refs []string
-			for _, f := range files {
-				refs = append(refs, "@"+f)
-			}
-			m.textarea.InsertString(strings.Join(refs, " ") + " ")
+		for _, f := range files {
+			m.addImageAttachment(f)
 		}
 		m.syncLayout()
 		return
@@ -203,7 +204,151 @@ func (m *Model) addImageAttachment(path string) {
 		}
 	}
 	m.attachedImages = append(m.attachedImages, path)
-	m.status = fmt.Sprintf("attached %s", filepath.Base(path))
+	m.status = fmt.Sprintf("attached attachment_%d (%s)", len(m.attachedImages), filepath.Base(path))
+}
+
+func (m *Model) attachmentSaveDir() string {
+	base := os.TempDir()
+	if m.eng != nil && m.eng.Home() != "" {
+		base = filepath.Join(m.eng.Home(), "attachments")
+	}
+	_ = os.MkdirAll(base, 0o755)
+	return base
+}
+
+func (m *Model) nextAttachmentPath(ext string) string {
+	if ext == "" {
+		ext = ".png"
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	idx := len(m.attachedImages) + 1
+	return filepath.Join(m.attachmentSaveDir(), fmt.Sprintf("attachment_%d_%d%s", idx, os.Getpid(), ext))
+}
+
+func (m *Model) decodeAndAttachBase64Image(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 64 {
+		return false
+	}
+	var ext, b64 string
+	if strings.HasPrefix(trimmed, "data:image/") {
+		semi := strings.Index(trimmed, ";base64,")
+		if semi <= len("data:image/") {
+			return false
+		}
+		ext = strings.TrimPrefix(trimmed[:semi], "data:image/")
+		if ext == "jpeg" {
+			ext = "jpg"
+		}
+		b64 = trimmed[semi+len(";base64,"):]
+	} else if strings.HasPrefix(trimmed, "iVBORw0KGgo") && !strings.ContainsAny(trimmed, " \t\n\r") {
+		ext = "png"
+		b64 = trimmed
+	} else if strings.HasPrefix(trimmed, "/9j/") && !strings.ContainsAny(trimmed, " \t\n\r") {
+		ext = "jpg"
+		b64 = trimmed
+	} else {
+		return false
+	}
+
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	outPath := m.nextAttachmentPath(ext)
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		return false
+	}
+	m.addImageAttachment(outPath)
+	return true
+}
+
+func (m *Model) pasteFromOSClipboard() {
+	outPath := m.nextAttachmentPath(".png")
+	if tryReadClipboardImage(outPath) {
+		m.addImageAttachment(outPath)
+		m.syncLayout()
+		return
+	}
+	_ = os.Remove(outPath)
+	if text, err := readClipboardText(); err == nil && text != "" {
+		m.handleInputPaste(text)
+		return
+	}
+	m.status = "clipboard empty (paste image, file path, or text)"
+}
+
+func tryReadClipboardImage(outPath string) bool {
+	switch runtime.GOOS {
+	case "darwin":
+		if _, err := exec.LookPath("pngpaste"); err == nil {
+			if exec.Command("pngpaste", outPath).Run() == nil {
+				if info, err := os.Stat(outPath); err == nil && info.Size() > 0 {
+					return true
+				}
+			}
+		}
+		script := fmt.Sprintf(`try
+set d to the clipboard as «class PNGf»
+set f to open for access POSIX file %q with write permission
+write d to f
+close access f
+return "ok"
+on error
+return "err"
+end try`, outPath)
+		out, err := exec.Command("osascript", "-e", script).Output()
+		if err == nil && strings.TrimSpace(string(out)) == "ok" {
+			if info, err := os.Stat(outPath); err == nil && info.Size() > 0 {
+				return true
+			}
+		}
+	case "windows":
+		ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) { $img.Save(%q, [System.Drawing.Imaging.ImageFormat]::Png); exit 0 } else { exit 1 }`, outPath)
+		if exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Run() == nil {
+			if info, err := os.Stat(outPath); err == nil && info.Size() > 0 {
+				return true
+			}
+		}
+	default:
+		if _, err := exec.LookPath("wl-paste"); err == nil {
+			if data, err := exec.Command("wl-paste", "--type", "image/png").Output(); err == nil && len(data) > 0 {
+				if os.WriteFile(outPath, data, 0o600) == nil {
+					return true
+				}
+			}
+		}
+		if _, err := exec.LookPath("xclip"); err == nil {
+			if data, err := exec.Command("xclip", "-selection", "clipboard", "-t", "image/png", "-o").Output(); err == nil && len(data) > 0 {
+				if os.WriteFile(outPath, data, 0o600) == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func readClipboardText() (string, error) {
+	var out []byte
+	var err error
+	switch runtime.GOOS {
+	case "darwin":
+		out, err = exec.Command("pbpaste").Output()
+	case "windows":
+		out, err = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw").Output()
+	default:
+		if _, lp := exec.LookPath("wl-paste"); lp == nil {
+			out, err = exec.Command("wl-paste", "--no-newline").Output()
+		} else if _, lp := exec.LookPath("xclip"); lp == nil {
+			out, err = exec.Command("xclip", "-selection", "clipboard", "-o").Output()
+		} else {
+			out, err = exec.Command("xsel", "--clipboard", "--output").Output()
+		}
+	}
+	return string(out), err
 }
 
 func (m Model) expandPastedTokens(s string) string {
@@ -222,8 +367,12 @@ func (m Model) renderAttachmentBar() string {
 		return ""
 	}
 	pills := make([]string, 0, len(m.attachedImages)+1)
-	for _, img := range m.attachedImages {
-		pills = append(pills, attachPillStyle.Render("🖼 "+filepath.Base(img)))
+	for i, p := range m.attachedImages {
+		icon := "📎"
+		if isImageExt(filepath.Ext(p)) {
+			icon = "🖼"
+		}
+		pills = append(pills, attachPillStyle.Render(fmt.Sprintf("%s attachment_%d", icon, i+1)))
 	}
 	pills = append(pills, statusStyle.Render("(ctrl+x clear)"))
 	return strings.Join(pills, " ")
