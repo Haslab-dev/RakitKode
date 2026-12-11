@@ -10,32 +10,32 @@ import (
 var (
 	landingTitleStyle = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("#818CF8")) // Indigo 400
+				Foreground(colorText)
 
 	landingTaglineStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#9CA3AF")) // Gray 400
+				Foreground(colorMuted)
 
 	landingBoxStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("#6366F1")). // Indigo 500
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(colorAccent).
+			Background(colorSurface).
 			Padding(0, 1)
 
 	landingSectionStyle = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("#C7D2FE")) // Indigo 200
+				Foreground(colorMuted)
 
 	landingCmdStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#38BDF8")) // Sky 400
+			Foreground(colorFocus)
 
 	landingKeyStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#E0E7FF")).
-			Background(lipgloss.Color("#312E81")). // Indigo 900
+			Foreground(colorText).
+			Background(colorKeyBg).
 			Padding(0, 1)
 
 	landingTipStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FCD34D")) // Amber 300
+			Foreground(colorMuted)
 )
 
 // landingText returns a compact plain-text representation used for headless

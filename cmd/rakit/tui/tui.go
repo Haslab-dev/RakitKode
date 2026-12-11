@@ -1429,13 +1429,23 @@ func (m Model) renderFooterBox() string {
 		mode = m.eng.PermissionModeFor(m.sessionID)
 	}
 	modeTitle := strings.ToUpper(mode[:1]) + mode[1:]
+	modeColor := colorAccent
+	switch strings.ToLower(mode) {
+	case "yolo":
+		modeColor = colorWarn
+	case "edit":
+		modeColor = colorTool
+	case "plan":
+		modeColor = colorFocus
+	}
+	modeStyled := lipgloss.NewStyle().Bold(true).Foreground(modeColor).Render(modeTitle)
 	eff, _ := m.effortAndThinkingLabel()
 	metaParts := []string{
-		userStyle.Render(modeTitle),
-		modelPillStyle.Render(m.modelLabel()),
+		modeStyled,
+		lipgloss.NewStyle().Foreground(colorText).Render(m.modelLabel()),
 	}
 	if eff != "" {
-		metaParts = append(metaParts, toolStyle.Render(eff))
+		metaParts = append(metaParts, lipgloss.NewStyle().Foreground(colorWarn).Render(eff))
 	}
 	metaLine := strings.Join(metaParts, statusStyle.Render(" · "))
 	inner := lipgloss.JoinVertical(lipgloss.Left, input, metaLine)
@@ -1460,11 +1470,12 @@ func (m *Model) syncLayout() {
 		taW = 20
 	}
 	m.textarea.SetWidth(taW)
-	vw := mw - 2
+	vw := mw - 4
 	if vw < 24 {
 		vw = 24
 	}
 	m.viewport.SetWidth(vw)
+	m.viewport.MouseWheelDelta = 1
 
 	used := lipgloss.Height(m.renderHeader()) +
 		lipgloss.Height(m.activityLine()) +
@@ -1549,20 +1560,21 @@ func (m *Model) overlayHeight() int {
 }
 
 // inputBorderStyle returns the dynamic border styling for the input box
-// reflecting the agent's live interaction state.
+// reflecting the agent's live interaction state in OpenCode's elevated card style.
 func (m Model) inputBorderStyle() lipgloss.Style {
 	base := lipgloss.NewStyle().
 		Border(lipgloss.ThickBorder(), false, false, false, true).
+		Background(colorSurface).
 		Padding(0, 1)
 	switch {
 	case m.cancelRequested:
-		return base.BorderForeground(lipgloss.Color("#ed8796"))
+		return base.BorderForeground(colorDanger)
 	case m.busy:
-		pulseColors := []string{"#c6a0f6", "#8aadf4", "#7dc4e4", "#8bd5ca", "#7dc4e4", "#8aadf4"}
+		pulseColors := []string{"#F38BA8", "#C6A0F6", "#8AADF4", "#8BD5CA", "#8AADF4", "#C6A0F6"}
 		c := pulseColors[(m.tick/3)%len(pulseColors)]
 		return base.BorderForeground(lipgloss.Color(c))
 	default:
-		return base.BorderForeground(lipgloss.Color("#8aadf4"))
+		return base.BorderForeground(colorAccent)
 	}
 }
 
@@ -1580,44 +1592,36 @@ func (m Model) renderModePill(mode string) string {
 	}
 }
 
-// renderHeader builds a clean top bar with subtle divider rule.
+// renderHeader builds a minimalist OpenCode-style top bar.
 func (m Model) renderHeader() string {
-	brand := brandPillStyle.Render("❖ rakit")
-	var statusPill string
-	if s := m.statusLabel(); s != "" {
-		statusPill = statusPillStyle.Render("● " + s)
-	}
-	wsPill := workspacePillStyle.Render("⌂ " + m.workspaceLabel())
-
-	mode := "build"
-	if m.eng != nil {
-		mode = m.eng.PermissionModeFor(m.sessionID)
-	}
-	modePill := m.renderModePill(mode)
-
-	pills := []string{brand}
-	if statusPill != "" {
-		pills = append(pills, statusPill)
-	}
-	pills = append(pills, modePill)
 	mw := m.mainWidth()
-	if mw >= 72 {
-		pills = append(pills, wsPill)
+	if mw <= 0 {
+		mw = m.width
 	}
-	if eff, think := m.effortAndThinkingLabel(); eff != "" && mw >= 84 {
-		pills = append(pills, statusPillStyle.Render("◆ "+eff+" · "+think))
+	brand := lipgloss.NewStyle().Bold(true).Foreground(colorText).Render("rakitkode")
+	ws := lipgloss.NewStyle().Foreground(colorMuted).Render(m.workspaceLabel())
+	left := brand + "  " + ws
+
+	var rightParts []string
+	if s := m.statusLabel(); s != "" {
+		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(colorSuccess).Render("● "+s))
 	}
-	if m.zaiQuota.Available && mw >= 104 {
+	if m.zaiQuota.Available && mw >= 96 {
 		lvl := m.zaiQuota.Level
 		if lvl == "" {
 			lvl = "zai"
 		}
-		pills = append(pills, mcpPillStyle.Render(fmt.Sprintf("⚡ %s 5h:%.0f%% wk:%.0f%%", lvl, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)))
+		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(colorMuted).Render(fmt.Sprintf("%s 5h:%.0f%% wk:%.0f%%", lvl, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)))
 	}
-	if env := strings.TrimPrefix(m.envLabel(), "  ·  "); env != "" && mw >= 120 {
-		pills = append(pills, mcpPillStyle.Render("⚡ "+env))
+	right := strings.Join(rightParts, lipgloss.NewStyle().Foreground(colorMuted).Render(" · "))
+
+	gap := mw - 1 - lipgloss.Width(left) - lipgloss.Width(right)
+	var bar string
+	if gap >= 2 && right != "" {
+		bar = left + strings.Repeat(" ", gap) + right
+	} else {
+		bar = left
 	}
-	bar := strings.Join(pills, " ")
 	ruleW := mw - 1
 	if ruleW < 10 {
 		ruleW = 10
@@ -1637,7 +1641,7 @@ func (m Model) View() tea.View {
 
 	header := m.renderHeader()
 
-	body := m.highlightSelection(m.viewport.View())
+	body := lipgloss.NewStyle().PaddingLeft(1).Render(m.highlightSelection(m.viewport.View()))
 	if len(m.pendingApproval) > 0 {
 		body = lipgloss.JoinVertical(lipgloss.Left, body, m.renderApprovalBox())
 	}

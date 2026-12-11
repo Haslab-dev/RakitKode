@@ -53,11 +53,8 @@ func (m Model) renderSidebar() string {
 	}
 
 	var lines []string
-	lines = append(lines, sidebarTitleStyle.Render("❖ SESSION"))
-	lines = append(lines, fmt.Sprintf("%s %s",
-		sidebarLabelStyle.Render("dir "),
-		sidebarValueStyle.Render(fitSidebarText(m.workspaceLabel(), innerW-5)),
-	))
+	lines = append(lines, sidebarTitleStyle.Render(fitSidebarText(m.workspaceLabel(), innerW)))
+	lines = append(lines, sidebarSectionStyle.Render("SESSION"))
 	lines = append(lines, fmt.Sprintf("%s %s",
 		sidebarLabelStyle.Render("mode"),
 		sidebarValueStyle.Render(strings.ToUpper(mode)),
@@ -66,7 +63,7 @@ func (m Model) renderSidebar() string {
 		lines = append(lines, sidebarLabelStyle.Render(fitSidebarText(env, innerW)))
 	}
 
-	lines = append(lines, rule)
+	lines = append(lines, "")
 	lines = append(lines, sidebarSectionStyle.Render("MODEL & CONTEXT"))
 	lines = append(lines, sidebarValueStyle.Render(fitSidebarText(m.modelLabel(), innerW)))
 	lines = append(lines, fmt.Sprintf("%s %s  %s %s",
@@ -79,13 +76,11 @@ func (m Model) renderSidebar() string {
 	if m.contextTokens > 0 {
 		window := llm.ContextWindowFor(m.modelName)
 		if window > 0 {
-			bar := renderContextBar(m.contextTokens, window)
 			pct := float64(m.contextTokens) / float64(window) * 100
-			lines = append(lines, fmt.Sprintf("%s %.0f%%", bar, pct))
-			lines = append(lines, sidebarLabelStyle.Render(fmt.Sprintf("%s / %s tok",
-				formatTokens(int64(m.contextTokens)), formatTokens(int64(window)))))
+			lines = append(lines, sidebarValueStyle.Render(fmt.Sprintf("%s tokens", formatTokens(int64(m.contextTokens)))))
+			lines = append(lines, sidebarLabelStyle.Render(fmt.Sprintf("%.0f%% used", pct)))
 		} else {
-			lines = append(lines, sidebarLabelStyle.Render(fmt.Sprintf("%s ctx tok", formatTokens(int64(m.contextTokens)))))
+			lines = append(lines, sidebarLabelStyle.Render(fmt.Sprintf("%s tokens", formatTokens(int64(m.contextTokens)))))
 		}
 	}
 	if m.cacheHit > 0 {
@@ -126,17 +121,18 @@ func (m Model) renderSidebar() string {
 		}
 	}
 
-	lines = append(lines, rule)
+	_ = rule
+	lines = append(lines, "")
 	lines = append(lines, sidebarSectionStyle.Render("SHORTCUTS"))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("Tab"), sidebarLabelStyle.Render("reasoning")))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("^O "), sidebarLabelStyle.Render("tool output")))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("^Y "), sidebarLabelStyle.Render("copy reply")))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("F2 "), sidebarLabelStyle.Render("hide panel")))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render("F3 "), sidebarLabelStyle.Render("wheel/select")))
-	lines = append(lines, fmt.Sprintf("%s %s", sidebarKeyStyle.Render(" / "), sidebarLabelStyle.Render("commands")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("tab "), sidebarLabelStyle.Render("reasoning")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("^o  "), sidebarLabelStyle.Render("tool output")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("^y  "), sidebarLabelStyle.Render("copy reply")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("f2  "), sidebarLabelStyle.Render("hide panel")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("f3  "), sidebarLabelStyle.Render("wheel/select")))
+	lines = append(lines, fmt.Sprintf("%s %s", sidebarValueStyle.Render("/   "), sidebarLabelStyle.Render("commands")))
 
 	if petLines := m.renderPetCard(innerW); len(petLines) > 0 && m.height >= 26 {
-		lines = append(lines, rule)
+		lines = append(lines, "")
 		lines = append(lines, sidebarSectionStyle.Render("COMPANION"))
 		lines = append(lines, petLines...)
 	}

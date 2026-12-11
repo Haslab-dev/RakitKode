@@ -34,8 +34,15 @@ var (
 			Foreground(lipgloss.Color("#6e738d"))
 
 	userStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#8aadf4")).
+			Foreground(colorAccent).
 			Bold(true)
+
+	userCardStyle = lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(colorAccent).
+			Background(colorSurface).
+			Foreground(colorText).
+			Padding(0, 1)
 
 	reasoningStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#6e738d")).
@@ -348,6 +355,9 @@ var (
 	mdCachedRenderer *glamour.TermRenderer
 )
 
+func strPtr(s string) *string { return &s }
+func boolPtr(b bool) *bool  { return &b }
+
 func mdRenderer(width int) (*glamour.TermRenderer, error) {
 	mdMu.Lock()
 	defer mdMu.Unlock()
@@ -357,6 +367,26 @@ func mdRenderer(width int) (*glamour.TermRenderer, error) {
 		style.Document.Margin = &zero
 		style.Document.BlockPrefix = ""
 		style.Document.BlockSuffix = ""
+		style.Document.Color = strPtr("#E2E8F0")
+
+		style.H1.Color = strPtr("#F38BA8")
+		style.H1.Bold = boolPtr(true)
+		style.H2.Color = strPtr("#8AADF4")
+		style.H2.Bold = boolPtr(true)
+		style.H3.Color = strPtr("#8BD5CA")
+		style.H3.Bold = boolPtr(true)
+		style.H4.Color = strPtr("#C6A0F6")
+		style.H4.Bold = boolPtr(true)
+		style.Strong.Color = strPtr("#F8FAFC")
+		style.Strong.Bold = boolPtr(true)
+		style.Emph.Color = strPtr("#EED49F")
+		style.Emph.Italic = boolPtr(true)
+		style.Code.Color = strPtr("#EED49F")
+		style.Code.BackgroundColor = strPtr("#24273A")
+		style.Link.Color = strPtr("#8AADF4")
+		style.LinkText.Color = strPtr("#8AADF4")
+		style.BlockQuote.Color = strPtr("#A5ADCB")
+
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(style),
 			glamour.WithWordWrap(width),
@@ -551,6 +581,14 @@ func (m *Model) renderBlock(i int) string {
 	default:
 		return b.content
 	}
+}
+
+func renderUserMessage(text string, width int) string {
+	w := width - 2
+	if w < 20 {
+		w = 20
+	}
+	return userCardStyle.Width(w).Render(text)
 }
 
 // reasoningTailLines is how many lines of a streaming reasoning block render
@@ -920,7 +958,7 @@ func (m *Model) hydrateTranscript() {
 		case "user":
 			for _, b := range msg.Content {
 				if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-					m.appendBlock(userStyle.Render("❯ ") + sanitizeUserText(b.Text))
+					m.appendBlock(renderUserMessage(sanitizeUserText(b.Text), m.markdownWidth()))
 				}
 			}
 		case "assistant":
