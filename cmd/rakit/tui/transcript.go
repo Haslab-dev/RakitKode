@@ -1308,9 +1308,9 @@ func (m Model) renderStatusBar() string {
 		left = statusStyle.Render(scroll+" pgup/wheel scroll · ") + left
 	}
 
-	selectHint := "F3 select"
-	if m.mouseSelectMode {
-		selectHint = "F3 scroll (SELECT ON)"
+	selectHint := "F3 wheel"
+	if !m.mouseSelectMode {
+		selectHint = "F3 select (WHEEL ON)"
 	}
 	used := len([]rune(stripAnsi(left))) + len([]rune(stripAnsi(right)))
 	hints := []string{

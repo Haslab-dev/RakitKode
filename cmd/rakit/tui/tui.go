@@ -214,9 +214,10 @@ func New(e *engine.Engine, sessionID string) Model {
 		viewport:    viewport.New(),
 		status:      "ready",
 		cur:         streamBlocks{reasoning: -1, text: -1},
-		toolLines:   map[string]int{},
-		blockCursor: -1,
-		stuckBottom: true,
+		toolLines:       map[string]int{},
+		blockCursor:     -1,
+		stuckBottom:     true,
+		mouseSelectMode: true,
 	}
 	// Soft-wrap long transcript lines; the default (horizontal scroll)
 	// shifts every row sideways once one line overflows.
