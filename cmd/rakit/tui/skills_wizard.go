@@ -126,12 +126,24 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 				sw.mode = skillModeDetail
 			}
 			return true, nil
-		case "ctrl+i", "i":
+		case "ctrl+i", "a":
 			if sw.filter == "" || key == "ctrl+i" {
 				sw.mode = skillModeInstall
 				sw.sourceIn = ""
 				sw.errMsg = ""
 				sw.statusMsg = ""
+				return true, nil
+			}
+			sw.filter += msg.Text
+			m.filterSkillsWizard()
+			return true, nil
+		case "i":
+			if sw.filter == "" {
+				lines := m.importExternalSkills("all")
+				m.reloadSkillsWizardList()
+				if len(lines) > 1 {
+					sw.statusMsg = strings.TrimSpace(stripAnsi(lines[1]))
+				}
 				return true, nil
 			}
 			sw.filter += msg.Text
@@ -242,7 +254,7 @@ func (m Model) renderSkillsWizard() string {
 		if sw.statusMsg != "" {
 			rows = append(rows, toolDotOKStyle.Render("  "+sw.statusMsg))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ move · type to filter · enter details · i install (URL/GitHub/path) · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ move · type filter · enter details · i auto-import · a install URL/path · esc close"))
 
 	case skillModeDetail:
 		if sw.sel < len(sw.view) {

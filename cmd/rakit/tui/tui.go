@@ -399,7 +399,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mcpWiz.statusMsg = "error: " + msg.err.Error()
 			m.mcpWiz.parseErr = msg.err.Error()
 		} else {
-			m.mcpWiz.statusMsg = "saved & connected: " + strings.Join(msg.names, ", ")
+			if msg.statusText != "" {
+				m.mcpWiz.statusMsg = msg.statusText
+			} else {
+				m.mcpWiz.statusMsg = "saved & connected: " + strings.Join(msg.names, ", ")
+			}
 			m.mcpWiz.mode = mcpModeList
 			m.refreshEnvCache()
 			m.reloadMCPWizardList()

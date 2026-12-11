@@ -34,8 +34,9 @@ type mcpWizard struct {
 }
 
 type mcpSavedMsg struct {
-	names []string
-	err   error
+	names      []string
+	statusText string
+	err        error
 }
 
 func (m *Model) openMCPWizard() {
@@ -78,6 +79,36 @@ func (m *Model) saveAndConnectMCPCmd(servers []mcp.ServerConfig) tea.Cmd {
 		_ = eng.MCP().ConnectAll(ctx)
 		eng.RegisterMCPTools()
 		return mcpSavedMsg{names: names}
+	}
+}
+
+func (m *Model) autoImportMCPCmd() tea.Cmd {
+	eng := m.eng
+	return func() tea.Msg {
+		if eng == nil || eng.MCP() == nil {
+			return mcpSavedMsg{err: fmt.Errorf("MCP manager unavailable")}
+		}
+		rep, err := eng.MCP().ImportFromExternalAgents(mcp.SourceAll, "", eng.Workspace())
+		if err != nil {
+			return mcpSavedMsg{err: err}
+		}
+		if len(rep.Imported) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			eng.MCP().DisconnectAll()
+			_ = eng.MCP().ConnectAll(ctx)
+			eng.RegisterMCPTools()
+		}
+		var parts []string
+		if len(rep.Imported) > 0 {
+			parts = append(parts, fmt.Sprintf("imported %d: %s", len(rep.Imported), strings.Join(rep.Imported, ", ")))
+		} else {
+			parts = append(parts, "no new MCP servers found")
+		}
+		if len(rep.Skipped) > 0 {
+			parts = append(parts, fmt.Sprintf("skipped %d dup", len(rep.Skipped)))
+		}
+		return mcpSavedMsg{names: rep.Imported, statusText: strings.Join(parts, " · ")}
 	}
 }
 
@@ -151,6 +182,13 @@ func (m *Model) handleMCPWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			mw.parsed = nil
 			mw.parseErr = ""
 			mw.statusMsg = ""
+			return true, nil
+		case "i":
+			if !mw.busy {
+				mw.busy = true
+				mw.statusMsg = "auto-importing from Claude Code / OpenCode / Codex…"
+				return true, m.autoImportMCPCmd()
+			}
 			return true, nil
 		case " ", "e":
 			if mw.sel < len(mw.servers) && !mw.busy {
@@ -287,7 +325,7 @@ func (m Model) renderMCPWizard() string {
 		if mw.statusMsg != "" {
 			rows = append(rows, toolDotOKStyle.Render("  "+mw.statusMsg))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · r reconnect · a add/import (CLI/JSON) · d delete · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · r reconnect · i auto-import (claude/opencode/codex) · a add · d delete · esc close"))
 
 	case mcpModeInput:
 		rows = append(rows, headerStyle.Render("add / import MCP — paste CLI (claude/opencode/codex) or JSON"))

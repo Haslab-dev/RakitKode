@@ -116,6 +116,19 @@ func TestMCPWizard_ParseCLIAndJSON(t *testing.T) {
 	if m.mcpWiz.parsed[0].Name != "my-http" || m.mcpWiz.parsed[0].Type != "http" {
 		t.Fatalf("unexpected parsed MCP: %+v", m.mcpWiz.parsed[0])
 	}
+
+	// Pressing 'i' in mcpModeList triggers auto-import
+	m.openMCPWizard()
+	_, cmd := m.handleMCPWizardKey(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	if cmd == nil {
+		t.Fatal("expected async auto-import cmd on 'i'")
+	}
+	msg := cmd()
+	updated, _ := m.Update(msg)
+	m2 := updated.(Model)
+	if m2.mcpWiz.busy {
+		t.Fatal("expected busy=false after mcpSavedMsg")
+	}
 }
 
 func TestSkillsWizard_InstallFromLocalPath(t *testing.T) {
