@@ -38,6 +38,8 @@ Usage:
   rakit benchmark [flags]         benchmark local small model vs Jev API
   rakit agentconfig               generate coding-agent configs from this engine config
   rakit import                    pull providers/MCP/skills from ~/.forge-ade
+  rakit update                    update rakit binary to the latest GitHub release
+  rakit upgrade                   alias for rakit update
   rakit version                   print version
 
 Run flags:
@@ -88,6 +90,8 @@ func run(args []string) int {
 		return cmdAgentConfig(args[1:])
 	case "import":
 		return cmdImport(args[1:])
+	case "update", "upgrade":
+		return cmdUpdate(args[1:])
 	case "version", "--version", "-v":
 		fmt.Println("rakit " + Version)
 		return 0
