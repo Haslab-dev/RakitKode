@@ -1552,7 +1552,6 @@ func (m *Model) overlayHeight() int {
 // reflecting the agent's live interaction state.
 func (m Model) inputBorderStyle() lipgloss.Style {
 	base := lipgloss.NewStyle().
-		Background(lipgloss.Color("#24273a")).
 		Border(lipgloss.ThickBorder(), false, false, false, true).
 		Padding(0, 1)
 	switch {
