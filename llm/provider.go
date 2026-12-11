@@ -1744,6 +1744,58 @@ func (c *LLMClient) SaveProfile(providerID, apiKey, baseURL, model string) error
 	return c.saveActiveProfileLocked()
 }
 
+// UpdateProviderKey updates the API key of an existing provider profile and
+// refreshes the live client key if that profile is currently active.
+func (c *LLMClient) UpdateProviderKey(providerID, newKey string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	found := false
+	for i := range c.profiles {
+		if c.profiles[i].ID == providerID {
+			c.profiles[i].APIKey = strings.TrimSpace(newKey)
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("provider %q not found", providerID)
+	}
+	if c.providerID == providerID {
+		c.apiKey = strings.TrimSpace(newKey)
+	}
+	c.persistActiveLocked()
+	return nil
+}
+
+// UpdateProviderBaseURL updates the BaseURL of an existing provider profile and
+// refreshes the live client baseURL if that profile is currently active.
+func (c *LLMClient) UpdateProviderBaseURL(providerID, newBaseURL string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cleanURL := strings.TrimRight(strings.TrimSpace(newBaseURL), "/")
+	if cleanURL == "" {
+		return fmt.Errorf("base URL cannot be empty")
+	}
+	found := false
+	for i := range c.profiles {
+		if c.profiles[i].ID == providerID {
+			c.profiles[i].BaseURL = cleanURL
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("provider %q not found", providerID)
+	}
+	if c.providerID == providerID {
+		c.baseURL = cleanURL
+	}
+	c.persistActiveLocked()
+	return nil
+}
+
 func (c *LLMClient) GetConfig() Profile {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1827,7 +1879,7 @@ func (c *LLMClient) ChatWithModelStreamDetailed(
 			} else if prefix, bare := splitModelID(model); prefix != "" && c.hasProviderPrefix(prefix) {
 				model = bare
 			}
-		} else if pID, bareModel := splitModelID(targetModel); pID != "" {
+		} else if pID, bareModel := splitModelID(targetModel); pID != "" && (c.hasProviderPrefix(pID) || c.providerID == "") {
 			providerID = pID
 			model = bareModel
 		}
@@ -1953,7 +2005,11 @@ func (c *LLMClient) ChatWithProviderStream(
 		reqCtx = idleCtx
 	}
 
-	url := strings.TrimRight(baseURL, "/") + "/chat/completions"
+	trimmedBase := strings.TrimRight(baseURL, "/")
+	url := trimmedBase + "/chat/completions"
+	if strings.HasSuffix(trimmedBase, "/chat/completions") {
+		url = trimmedBase
+	}
 
 	doRequest := func(body map[string]interface{}) (*http.Response, error) {
 		bodyBytes, err := json.Marshal(body)

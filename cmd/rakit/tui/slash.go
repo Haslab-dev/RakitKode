@@ -111,8 +111,13 @@ var slashCommands = []command{
 	},
 	{
 		name:        "/provider",
-		description: "manage LLM providers: add (OpenAI/Anthropic), fetch models, enable/disable",
+		description: "manage LLM providers: add, change API key (k), change URL (u), fetch models, enable/disable",
 		action:      actionProvider,
+	},
+	{
+		name:        "/apikey",
+		description: "update API key for the active provider (or open provider key editor)",
+		action:      actionAPIKey,
 	},
 	{
 		name:        "/queue",
@@ -995,10 +1000,52 @@ func actionProvider(m *Model) ([]string, tea.Cmd) {
 		}
 		id := args[1]
 		return []string{statusStyle.Render("fetching latest models for " + id + "…")}, m.fetchProviderModelsCmd(id, "", "", "", false)
+	case "key":
+		if len(args) < 2 {
+			return []string{errorStyle.Render("usage: /provider key <id> [new_api_key]")}, nil
+		}
+		id := args[1]
+		if len(args) == 2 {
+			m.openProviderWizard()
+			m.providerWiz.editingID = id
+			m.providerWiz.editingName = id
+			m.providerWiz.keyInput = ""
+			m.providerWiz.mode = provModeEditKey
+			return nil, nil
+		}
+		if err := m.eng.LLM().UpdateProviderKey(id, args[2]); err != nil {
+			return []string{errorStyle.Render("error: " + err.Error())}, nil
+		}
+		return []string{toolDotOKStyle.Render("✓ updated API key for " + id)}, nil
 	default:
 		m.openProviderWizard()
 		return nil, nil
 	}
+}
+
+func actionAPIKey(m *Model) ([]string, tea.Cmd) {
+	if m.eng == nil || m.eng.LLM() == nil {
+		return []string{headerStyle.Render("apikey"), statusStyle.Render("  no engine attached")}, nil
+	}
+	args := m.slashArgs()
+	cfg := m.eng.LLM().GetConfig()
+	if len(args) == 0 {
+		m.openProviderWizard()
+		if cfg.ProviderID != "" {
+			m.providerWiz.editingID = cfg.ProviderID
+			m.providerWiz.editingName = cfg.ProviderID
+			m.providerWiz.keyInput = ""
+			m.providerWiz.mode = provModeEditKey
+		}
+		return nil, nil
+	}
+	if cfg.ProviderID == "" {
+		return []string{errorStyle.Render("no active provider selected; use /provider")}, nil
+	}
+	if err := m.eng.LLM().UpdateProviderKey(cfg.ProviderID, args[0]); err != nil {
+		return []string{errorStyle.Render("error: " + err.Error())}, nil
+	}
+	return []string{toolDotOKStyle.Render("✓ updated API key for " + cfg.ProviderID)}, nil
 }
 
 // actionSkills opens the interactive skills browser/installer (/skills),

@@ -78,6 +78,24 @@ func TestProviderWizard_AddFetchEnableDisable(t *testing.T) {
 	if !strings.Contains(stripAnsi(strings.Join(lines, "\n")), "enabled=true") {
 		t.Fatalf("expected enabled=true, got %v", lines)
 	}
+
+	// Edit API key via 'k' shortcut in provider wizard list
+	m2.openProviderWizard()
+	_, _ = m2.handleProviderWizardKey(tea.KeyPressMsg{Code: 'k', Text: "k"})
+	if m2.providerWiz.mode != provModeEditKey {
+		t.Fatalf("expected provModeEditKey on 'k', got %v", m2.providerWiz.mode)
+	}
+	m2.providerWiz.keyInput = "sk-rotated-key"
+	_, _ = m2.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m2.providerWiz.mode != provModeList {
+		t.Fatalf("expected provModeList after saving key, got %v", m2.providerWiz.mode)
+	}
+
+	// Edit API key via /provider key command
+	lines, _ = m2.handleSlashInput("/provider key myproxy sk-slash-key")
+	if !strings.Contains(stripAnsi(strings.Join(lines, "\n")), "updated API key") {
+		t.Fatalf("expected updated API key confirmation, got %v", lines)
+	}
 }
 
 func TestMCPWizard_ParseCLIAndJSON(t *testing.T) {

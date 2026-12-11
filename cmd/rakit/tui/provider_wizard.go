@@ -20,6 +20,8 @@ const (
 	provModeEndpoint
 	provModeKey
 	provModeModels
+	provModeEditKey
+	provModeEditURL
 )
 
 type providerWizard struct {
@@ -29,7 +31,9 @@ type providerWizard struct {
 	profiles []llm.ProviderProfile
 	sel      int
 
-	// Add wizard state
+	// Add / edit wizard state
+	editingID    string
+	editingName  string
 	apiType      string // "openai" | "anthropic"
 	typeSel      int    // 0 = openai, 1 = anthropic
 	nameInput    string
@@ -108,14 +112,34 @@ func (m *Model) handleProviderWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			pw.open = false
 			pw.mode = provModeClosed
 			return true, nil
-		case "up", "k", "ctrl+p":
+		case "up", "ctrl+p":
 			if pw.sel > 0 {
 				pw.sel--
 			}
 			return true, nil
-		case "down", "j", "ctrl+n":
+		case "down", "ctrl+n":
 			if pw.sel < len(pw.profiles)-1 {
 				pw.sel++
+			}
+			return true, nil
+		case "k":
+			if pw.sel < len(pw.profiles) {
+				p := pw.profiles[pw.sel]
+				pw.editingID = p.ID
+				pw.editingName = p.Name
+				pw.keyInput = ""
+				pw.statusMsg = ""
+				pw.mode = provModeEditKey
+			}
+			return true, nil
+		case "u":
+			if pw.sel < len(pw.profiles) {
+				p := pw.profiles[pw.sel]
+				pw.editingID = p.ID
+				pw.editingName = p.Name
+				pw.urlInput = p.BaseURL
+				pw.statusMsg = ""
+				pw.mode = provModeEditURL
 			}
 			return true, nil
 		case "a":
@@ -394,6 +418,65 @@ func (m *Model) handleProviderWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			}
 			return true, nil
 		}
+
+	case provModeEditKey:
+		switch key {
+		case "esc":
+			pw.mode = provModeList
+			pw.statusMsg = ""
+			return true, nil
+		case "enter":
+			if m.eng != nil && m.eng.LLM() != nil {
+				if err := m.eng.LLM().UpdateProviderKey(pw.editingID, pw.keyInput); err != nil {
+					pw.statusMsg = "error: " + err.Error()
+				} else {
+					pw.statusMsg = "updated API key for " + pw.editingName
+					m.reloadProviderWizardList()
+				}
+			}
+			pw.keyInput = ""
+			pw.mode = provModeList
+			return true, nil
+		case "backspace":
+			pw.keyInput = trimLastRune(pw.keyInput)
+			return true, nil
+		default:
+			if msg.Text != "" {
+				pw.keyInput += msg.Text
+			}
+			return true, nil
+		}
+
+	case provModeEditURL:
+		switch key {
+		case "esc":
+			pw.mode = provModeList
+			pw.statusMsg = ""
+			return true, nil
+		case "enter":
+			if strings.TrimSpace(pw.urlInput) == "" {
+				pw.statusMsg = "base URL cannot be empty"
+				return true, nil
+			}
+			if m.eng != nil && m.eng.LLM() != nil {
+				if err := m.eng.LLM().UpdateProviderBaseURL(pw.editingID, pw.urlInput); err != nil {
+					pw.statusMsg = "error: " + err.Error()
+				} else {
+					pw.statusMsg = "updated endpoint for " + pw.editingName
+					m.reloadProviderWizardList()
+				}
+			}
+			pw.mode = provModeList
+			return true, nil
+		case "backspace":
+			pw.urlInput = trimLastRune(pw.urlInput)
+			return true, nil
+		default:
+			if msg.Text != "" {
+				pw.urlInput += msg.Text
+			}
+			return true, nil
+		}
 	}
 	return true, nil
 }
@@ -434,7 +517,7 @@ func (m Model) renderProviderWizard() string {
 		if pw.statusMsg != "" {
 			rows = append(rows, toolDotOKStyle.Render("  "+pw.statusMsg))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · f fetch models · a add · d delete · enter pick model · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · k key · u url · f fetch · a add · d delete · enter pick · esc close"))
 
 	case provModeType:
 		rows = append(rows, headerStyle.Render("add provider (1/5) — choose API compatibility"))
@@ -517,6 +600,20 @@ func (m Model) renderProviderWizard() string {
 			}
 			rows = append(rows, statusStyle.Render("type model IDs · ctrl+r retry fetch · enter save · esc back"))
 		}
+
+	case provModeEditKey:
+		rows = append(rows, headerStyle.Render("update API key — "+pw.editingName))
+		masked := strings.Repeat("•", len([]rune(pw.keyInput)))
+		rows = append(rows, menuRowSelectedStyle.Render("  New API Key: "+masked+"▌"))
+		rows = append(rows, statusStyle.Render("paste new key (empty clears key) · enter save · esc cancel"))
+
+	case provModeEditURL:
+		rows = append(rows, headerStyle.Render("update endpoint URL — "+pw.editingName))
+		rows = append(rows, menuRowSelectedStyle.Render("  Base URL: "+pw.urlInput+"▌"))
+		if pw.statusMsg != "" {
+			rows = append(rows, errorStyle.Render("  "+pw.statusMsg))
+		}
+		rows = append(rows, statusStyle.Render("edit URL (e.g. https://gateway/v1) · enter save · esc cancel"))
 	}
 	return menuStyle.Render(strings.Join(rows, "\n"))
 }

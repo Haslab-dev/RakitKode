@@ -155,3 +155,23 @@ func TestFindProviderForModelReroutesStalePrefix(t *testing.T) {
 		t.Fatalf("expected prov-zai/glm-5.3-flash to stay on prov-zai, got %q", got)
 	}
 }
+
+func TestUpdateProviderKeyAndBaseURL(t *testing.T) {
+	c := newResolveTestClient(t)
+	c.SetActiveModel("prov-1", "glm-5.3-flash")
+
+	if err := c.UpdateProviderKey("prov-1", "sk-updated-999"); err != nil {
+		t.Fatalf("UpdateProviderKey failed: %v", err)
+	}
+	if err := c.UpdateProviderBaseURL("prov-1", "https://new-gateway.example/v1/"); err != nil {
+		t.Fatalf("UpdateProviderBaseURL failed: %v", err)
+	}
+
+	cfg := c.GetConfig()
+	if cfg.APIKey != "sk-updated-999" {
+		t.Fatalf("expected updated active key, got %q", cfg.APIKey)
+	}
+	if cfg.BaseURL != "https://new-gateway.example/v1" {
+		t.Fatalf("expected trimmed updated baseURL, got %q", cfg.BaseURL)
+	}
+}

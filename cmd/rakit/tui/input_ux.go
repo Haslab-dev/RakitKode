@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"os"
@@ -246,15 +247,32 @@ func copyToClipboard(text string) error {
 	switch runtime.GOOS {
 	case "darwin":
 		cmd = exec.Command("pbcopy")
+	case "windows":
+		if _, err := exec.LookPath("powershell"); err == nil {
+			cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+				"[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())")
+		} else if _, err := exec.LookPath("clip"); err == nil {
+			cmd = exec.Command("clip")
+		}
 	default:
 		if _, err := exec.LookPath("wl-copy"); err == nil {
 			cmd = exec.Command("wl-copy")
 		} else if _, err := exec.LookPath("xclip"); err == nil {
 			cmd = exec.Command("xclip", "-selection", "clipboard")
-		} else {
+		} else if _, err := exec.LookPath("xsel"); err == nil {
 			cmd = exec.Command("xsel", "--clipboard", "--input")
 		}
 	}
-	cmd.Stdin = strings.NewReader(text)
-	return cmd.Run()
+	if cmd != nil {
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	// Fallback to OSC 52 terminal clipboard escape sequence (works over SSH & Windows Terminal).
+	enc := base64.StdEncoding.EncodeToString([]byte(text))
+	if _, err := fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\x07", enc); err != nil {
+		return err
+	}
+	return nil
 }
