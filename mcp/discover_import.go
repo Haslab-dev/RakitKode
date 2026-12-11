@@ -17,6 +17,7 @@ const (
 	SourceClaude   ImportSource = "claude"
 	SourceOpenCode ImportSource = "opencode"
 	SourceCodex    ImportSource = "codex"
+	SourceAGY      ImportSource = "agy"
 )
 
 // ImportReport summarizes an external MCP import run.
@@ -54,6 +55,7 @@ func (m *Manager) ImportFromExternalAgents(source ImportSource, userHome, worksp
 	wantClaude := source == "" || source == SourceAll || source == SourceClaude
 	wantOpenCode := source == "" || source == SourceAll || source == SourceOpenCode
 	wantCodex := source == "" || source == SourceAll || source == SourceCodex
+	wantAGY := source == "" || source == SourceAll || source == SourceAGY
 
 	if wantClaude {
 		addFrom("claude", filepath.Join(userHome, ".claude.json"), loadClaudeMCPFile)
@@ -73,6 +75,17 @@ func (m *Manager) ImportFromExternalAgents(source ImportSource, userHome, worksp
 		addFrom("codex", filepath.Join(userHome, ".codex", "config.toml"), loadCodexTOMLFile)
 		if workspace != "" {
 			addFrom("codex", filepath.Join(workspace, ".codex", "config.toml"), loadCodexTOMLFile)
+		}
+	}
+	if wantAGY {
+		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity-cli", "mcp_config.json"), loadGenericMCPJSONFile)
+		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity-cli", "settings.json"), loadGenericMCPJSONFile)
+		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity", "mcp_config.json"), loadGenericMCPJSONFile)
+		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity", "settings.json"), loadGenericMCPJSONFile)
+		addFrom("agy", filepath.Join(userHome, ".gemini", "settings.json"), loadGenericMCPJSONFile)
+		if workspace != "" {
+			addFrom("agy", filepath.Join(workspace, ".gemini", "mcp_config.json"), loadGenericMCPJSONFile)
+			addFrom("agy", filepath.Join(workspace, ".gemini", "settings.json"), loadGenericMCPJSONFile)
 		}
 	}
 

@@ -1203,10 +1203,12 @@ func actionMCP(m *Model) ([]string, tea.Cmd) {
 				src = mcp.SourceOpenCode
 			case "codex":
 				src = mcp.SourceCodex
+			case "agy", "antigravity":
+				src = mcp.SourceAGY
 			case "all":
 				src = mcp.SourceAll
 			default:
-				return []string{errorStyle.Render("unknown source " + args[1] + " — use claude|opencode|codex|all")}, nil
+				return []string{errorStyle.Render("unknown source " + args[1] + " — use claude|opencode|codex|agy|all")}, nil
 			}
 		}
 		rep, err := m.eng.MCP().ImportFromExternalAgents(src, "", m.eng.Workspace())
@@ -1215,7 +1217,7 @@ func actionMCP(m *Model) ([]string, tea.Cmd) {
 		}
 		out := []string{headerStyle.Render("mcp import (" + string(src) + ")")}
 		if len(rep.Imported) == 0 && len(rep.Skipped) == 0 {
-			return append(out, statusStyle.Render("  no external MCP servers found in Claude Code / OpenCode / Codex")), nil
+			return append(out, statusStyle.Render("  no external MCP servers found in Claude Code / OpenCode / Codex / AGY CLI")), nil
 		}
 		if len(rep.Imported) > 0 {
 			out = append(out, toolDotOKStyle.Render(fmt.Sprintf("  ✓ imported %d: %s", len(rep.Imported), strings.Join(rep.Imported, ", "))))
