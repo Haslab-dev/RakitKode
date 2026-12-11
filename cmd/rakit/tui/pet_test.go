@@ -129,12 +129,13 @@ func TestPasteCollapseAndImageDragDropAndSelectMode(t *testing.T) {
 		t.Fatalf("expanded paste mismatch: got %q, want %q", got, longPaste)
 	}
 
-	// 3. Default is native terminal drag-to-select (MouseModeNone); F3 toggles wheel capture.
-	if !m.mouseSelectMode || m.View().MouseMode != tea.MouseModeNone {
-		t.Fatalf("expected default MouseModeNone for drag-to-select")
+	// 3. Default is wheel capture (MouseModeCellMotion) so scrolling moves only the chat viewport;
+	// F3 toggles native terminal drag-to-select (MouseModeNone).
+	if m.mouseSelectMode || m.View().MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected default MouseModeCellMotion for chat viewport scrolling")
 	}
 	_, _ = actionSelectMode(&m)
-	if m.mouseSelectMode || m.View().MouseMode != tea.MouseModeCellMotion {
-		t.Fatalf("expected MouseModeCellMotion after toggling F3")
+	if !m.mouseSelectMode || m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("expected MouseModeNone after toggling F3")
 	}
 }

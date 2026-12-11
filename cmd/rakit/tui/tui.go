@@ -217,7 +217,7 @@ func New(e *engine.Engine, sessionID string) Model {
 		toolLines:       map[string]int{},
 		blockCursor:     -1,
 		stuckBottom:     true,
-		mouseSelectMode: true,
+		mouseSelectMode: false,
 	}
 	// Soft-wrap long transcript lines; the default (horizontal scroll)
 	// shifts every row sideways once one line overflows.
