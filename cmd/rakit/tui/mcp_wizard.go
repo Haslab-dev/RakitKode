@@ -112,6 +112,24 @@ func (m *Model) autoImportMCPCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) authMCPServerCmd(name string) tea.Cmd {
+	eng := m.eng
+	return func() tea.Msg {
+		if eng == nil || eng.MCP() == nil {
+			return mcpSavedMsg{err: fmt.Errorf("MCP manager unavailable")}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if err := eng.MCP().AuthenticateServer(ctx, name, nil); err != nil {
+			return mcpSavedMsg{err: err}
+		}
+		eng.MCP().DisconnectAll()
+		_ = eng.MCP().ConnectAll(ctx)
+		eng.RegisterMCPTools()
+		return mcpSavedMsg{names: []string{name}, statusText: "authenticated & connected: " + name}
+	}
+}
+
 func (m *Model) toggleMCPServerCmd(s mcp.ServerConfig) tea.Cmd {
 	eng := m.eng
 	return func() tea.Msg {
@@ -188,6 +206,18 @@ func (m *Model) handleMCPWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 				mw.busy = true
 				mw.statusMsg = "auto-importing from Claude Code / OpenCode / Codex…"
 				return true, m.autoImportMCPCmd()
+			}
+			return true, nil
+		case "o":
+			if mw.sel < len(mw.servers) && !mw.busy {
+				s := mw.servers[mw.sel]
+				if s.URL == "" {
+					mw.statusMsg = s.Name + " is stdio (no OAuth needed)"
+					return true, nil
+				}
+				mw.busy = true
+				mw.statusMsg = "opening browser for " + s.Name + " OAuth login…"
+				return true, m.authMCPServerCmd(s.Name)
 			}
 			return true, nil
 		case " ", "e":
@@ -325,7 +355,7 @@ func (m Model) renderMCPWizard() string {
 		if mw.statusMsg != "" {
 			rows = append(rows, toolDotOKStyle.Render("  "+mw.statusMsg))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · r reconnect · i auto-import (claude/opencode/codex) · a add · d delete · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ move · space/e toggle · o oauth login · r reconnect · i auto-import · a add · d delete · esc close"))
 
 	case mcpModeInput:
 		rows = append(rows, headerStyle.Render("add / import MCP — paste CLI (claude/opencode/codex) or JSON"))

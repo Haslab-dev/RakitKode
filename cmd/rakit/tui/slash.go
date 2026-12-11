@@ -1204,6 +1204,12 @@ func actionMCP(m *Model) ([]string, tea.Cmd) {
 			return out, m.mcpReconnectCmd()
 		}
 		return out, nil
+	case args[0] == "auth":
+		if len(args) < 2 {
+			return []string{errorStyle.Render("usage: /mcp auth <server_name>")}, nil
+		}
+		name := args[1]
+		return []string{statusStyle.Render("opening browser for " + name + " OAuth 2.1 login…")}, m.authMCPServerCmd(name)
 	case len(args) >= 1 && args[0] == "reconnect":
 		return []string{statusStyle.Render("reconnecting mcp servers…")}, m.mcpReconnectCmd()
 	case len(args) >= 2 && (args[0] == "on" || args[0] == "off"):

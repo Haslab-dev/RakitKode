@@ -35,6 +35,16 @@ func (m *Manager) connectServer(ctx context.Context, cfg ServerConfig) (*serverC
 	}
 	// Remote transports (streamable HTTP / SSE).
 	if cfg.URL != "" || strings.EqualFold(cfg.Type, "http") || strings.EqualFold(cfg.Type, "sse") || strings.EqualFold(cfg.Type, "remote") {
+		if cfg.Headers["Authorization"] == "" && cfg.Env["AUTHORIZATION"] == "" && cfg.Env["MCP_API_KEY"] == "" {
+			if tok := m.resolveBearerToken(ctx, cfg); tok != "" {
+				hdrs := make(map[string]string, len(cfg.Headers)+1)
+				for k, v := range cfg.Headers {
+					hdrs[k] = v
+				}
+				hdrs["Authorization"] = "Bearer " + tok
+				cfg.Headers = hdrs
+			}
+		}
 		tr, err := newHTTPTransport(cfg)
 		if err != nil {
 			return nil, err

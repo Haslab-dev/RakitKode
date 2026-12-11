@@ -40,6 +40,10 @@ func TestImportFromExternalAgentsDeduplicates(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(ocDir, "opencode.json"), []byte(`{
 		"mcp": {
+			"servers": {
+				"atlassian": {"type": "remote", "url": "https://mcp.atlassian.com/v2/mcp"},
+				"figma-remote": {"type": "remote", "url": "https://mcp.figma.com/mcp"}
+			},
 			"github-oc": {"type": "local", "command": ["npx", "-y", "@modelcontextprotocol/server-github"]},
 			"remote-docs": {"type": "remote", "url": "https://docs.example.com/mcp"}
 		}
@@ -68,9 +72,9 @@ url = "https://mcp.linear.app/sse"
 		t.Fatalf("ImportFromExternalAgents failed: %v", err)
 	}
 
-	// Expected imported: github, remote-docs, linear (3 new; context7, github-oc, context7-codex skipped as duplicates)
-	if len(rep.Imported) != 3 {
-		t.Fatalf("expected 3 imported servers, got %v (skipped=%v)", rep.Imported, rep.Skipped)
+	// Expected imported: github, atlassian, figma-remote, remote-docs, linear (5 new; 3 duplicates skipped)
+	if len(rep.Imported) != 5 {
+		t.Fatalf("expected 5 imported servers, got %v (skipped=%v)", rep.Imported, rep.Skipped)
 	}
 	if len(rep.Skipped) != 3 {
 		t.Fatalf("expected 3 skipped duplicates, got %v", rep.Skipped)

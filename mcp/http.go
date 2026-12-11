@@ -112,6 +112,10 @@ func (t *httpTransport) request(ctx context.Context, method string, params any) 
 		return nil, fmt.Errorf("mcp http %s: %w", method, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("401 Unauthorized — OAuth login required (run /mcp auth or press 'o' in /mcp)")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("mcp http %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
@@ -140,6 +144,9 @@ func (t *httpTransport) notify(method string, params any) error {
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("401 Unauthorized — OAuth login required (run /mcp auth or press 'o' in /mcp)")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("mcp http notification %s: status %d", method, resp.StatusCode)
 	}

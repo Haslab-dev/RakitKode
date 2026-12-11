@@ -170,14 +170,14 @@ func loadOpenCodeMCPFile(path string) ([]ServerConfig, error) {
 		return nil, err
 	}
 	var doc struct {
-		MCP        map[string]openCodeMCPEntry `json:"mcp"`
-		MCPServers map[string]ServerConfig     `json:"mcpServers"`
+		MCP        map[string]json.RawMessage `json:"mcp"`
+		MCPServers map[string]ServerConfig    `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	var out []ServerConfig
-	for name, entry := range doc.MCP {
+
+	parseEntry := func(name string, entry openCodeMCPEntry) ServerConfig {
 		s := ServerConfig{
 			Name:    name,
 			Enabled: true,
@@ -201,7 +201,24 @@ func loadOpenCodeMCPFile(path string) ([]ServerConfig, error) {
 		} else {
 			s.Env = entry.Env
 		}
-		out = append(out, normalizeServerConfig(s))
+		return normalizeServerConfig(s)
+	}
+
+	var out []ServerConfig
+	for key, val := range doc.MCP {
+		if key == "servers" {
+			var nested map[string]openCodeMCPEntry
+			if err := json.Unmarshal(val, &nested); err == nil && len(nested) > 0 {
+				for name, entry := range nested {
+					out = append(out, parseEntry(name, entry))
+				}
+				continue
+			}
+		}
+		var entry openCodeMCPEntry
+		if err := json.Unmarshal(val, &entry); err == nil && (entry.URL != "" || len(entry.Command) > 0) {
+			out = append(out, parseEntry(key, entry))
+		}
 	}
 	for name, s := range doc.MCPServers {
 		if s.Name == "" {
