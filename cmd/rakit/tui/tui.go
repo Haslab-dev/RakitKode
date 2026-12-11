@@ -745,10 +745,11 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		}
 		return true, nil
 	case "ctrl+y":
-		if err := copyToClipboard(m.lastAssistantText()); err != nil {
+		text, label := m.selectedOrLastText()
+		if err := copyToClipboard(text); err != nil {
 			m.status = "copy: " + err.Error()
 		} else {
-			m.status = "✓ copied last response"
+			m.status = "✓ copied " + label
 		}
 		return true, nil
 	case "ctrl+v", "alt+v":

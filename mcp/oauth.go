@@ -28,14 +28,18 @@ type OAuthToken struct {
 	RefreshToken  string    `json:"refresh_token,omitempty"`
 	TokenType     string    `json:"token_type,omitempty"`
 	ClientID      string    `json:"client_id,omitempty"`
+	ClientSecret  string    `json:"client_secret,omitempty"`
 	TokenEndpoint string    `json:"token_endpoint,omitempty"`
 	ExpiresAt     time.Time `json:"expires_at,omitempty"`
 }
 
 type oauthMetadata struct {
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	RegistrationEndpoint  string `json:"registration_endpoint"`
+	AuthorizationEndpoint           string   `json:"authorization_endpoint"`
+	TokenEndpoint                   string   `json:"token_endpoint"`
+	RegistrationEndpoint            string   `json:"registration_endpoint"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
+	ScopesSupported                 []string `json:"scopes_supported"`
+	DiscoveredScope                 string   `json:"-"`
 }
 
 func (m *Manager) oauthStorePath() string {
@@ -155,10 +159,20 @@ func (m *Manager) AuthenticateServer(ctx context.Context, serverName string, onU
 	port := ln.Addr().(*net.TCPAddr).Port
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 
-	clientID := "rakitkode"
+	clientID := ""
+	clientSecret := ""
 	if meta.RegistrationEndpoint != "" {
-		if regID, err := registerPKCEClient(ctx, meta.RegistrationEndpoint, redirectURI); err == nil && regID != "" {
-			clientID = regID
+		regID, regSecret, regErr := registerPKCEClient(ctx, meta, redirectURI)
+		if regErr != nil {
+			return fmt.Errorf("oauth client registration for %s: %w", serverName, regErr)
+		}
+		clientID = regID
+		clientSecret = regSecret
+	} else {
+		clientID = cfg.Env["OAUTH_CLIENT_ID"]
+		clientSecret = cfg.Env["OAUTH_CLIENT_SECRET"]
+		if clientID == "" {
+			return fmt.Errorf("server %s does not advertise registration_endpoint; set OAUTH_CLIENT_ID in server env", serverName)
 		}
 	}
 
@@ -220,6 +234,9 @@ func (m *Manager) AuthenticateServer(ctx context.Context, serverName string, onU
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
 	q.Set("state", state)
+	if scope := meta.effectiveScope(); scope != "" {
+		q.Set("scope", scope)
+	}
 	u.RawQuery = q.Encode()
 	authURL := u.String()
 
@@ -237,7 +254,7 @@ func (m *Manager) AuthenticateServer(ctx context.Context, serverName string, onU
 		return fmt.Errorf("oauth login timed out or cancelled: %w", ctx.Err())
 	}
 
-	tok, err := exchangeOAuthCode(ctx, meta.TokenEndpoint, clientID, code, redirectURI, verifier, cfg.URL)
+	tok, err := exchangeOAuthCode(ctx, meta.TokenEndpoint, clientID, clientSecret, code, redirectURI, verifier, cfg.URL)
 	if err != nil {
 		return err
 	}
@@ -247,7 +264,37 @@ func (m *Manager) AuthenticateServer(ctx context.Context, serverName string, onU
 	return nil
 }
 
-var resourceMetaRe = regexp.MustCompile(`resource_metadata="([^"]+)"`)
+var (
+	resourceMetaRe = regexp.MustCompile(`resource_metadata="([^"]+)"`)
+	scopeHeaderRe  = regexp.MustCompile(`scope="([^"]+)"`)
+)
+
+func (m oauthMetadata) effectiveScope() string {
+	if m.DiscoveredScope != "" {
+		return m.DiscoveredScope
+	}
+	if len(m.ScopesSupported) > 0 {
+		return strings.Join(m.ScopesSupported, " ")
+	}
+	return ""
+}
+
+func (m oauthMetadata) preferredAuthMethod() string {
+	if len(m.TokenEndpointAuthMethodsSupported) == 0 {
+		return "none"
+	}
+	for _, method := range m.TokenEndpointAuthMethodsSupported {
+		if method == "none" {
+			return "none"
+		}
+	}
+	for _, method := range m.TokenEndpointAuthMethodsSupported {
+		if method == "client_secret_post" {
+			return "client_secret_post"
+		}
+	}
+	return m.TokenEndpointAuthMethodsSupported[0]
+}
 
 func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetadata, error) {
 	httpClient := &http.Client{Timeout: 12 * time.Second}
@@ -257,8 +304,8 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetad
 	}
 	origin := parsed.Scheme + "://" + parsed.Host
 
-	// 1. Probe MCP endpoint for WWW-Authenticate resource_metadata
-	var resourceMetaURL string
+	// 1. Probe MCP endpoint for WWW-Authenticate resource_metadata & scope
+	var resourceMetaURL, headerScope string
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	if resp, err := httpClient.Do(req); err == nil {
@@ -266,6 +313,9 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetad
 		if wa := resp.Header.Get("WWW-Authenticate"); wa != "" {
 			if m := resourceMetaRe.FindStringSubmatch(wa); len(m) > 1 {
 				resourceMetaURL = m[1]
+			}
+			if m := scopeHeaderRe.FindStringSubmatch(wa); len(m) > 1 {
+				headerScope = m[1]
 			}
 		}
 	}
@@ -280,9 +330,15 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetad
 			if prResp.StatusCode == http.StatusOK {
 				var pr struct {
 					AuthorizationServers []string `json:"authorization_servers"`
+					ScopesSupported      []string `json:"scopes_supported"`
 				}
-				if json.NewDecoder(prResp.Body).Decode(&pr) == nil && len(pr.AuthorizationServers) > 0 {
-					authServer = strings.TrimRight(pr.AuthorizationServers[0], "/")
+				if json.NewDecoder(prResp.Body).Decode(&pr) == nil {
+					if len(pr.AuthorizationServers) > 0 {
+						authServer = strings.TrimRight(pr.AuthorizationServers[0], "/")
+					}
+					if headerScope == "" && len(pr.ScopesSupported) > 0 {
+						headerScope = strings.Join(pr.ScopesSupported, " ")
+					}
 				}
 			}
 		}
@@ -292,6 +348,7 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetad
 	for _, metaURL := range []string{
 		authServer + "/.well-known/oauth-authorization-server",
 		origin + "/.well-known/oauth-authorization-server",
+		authServer + "/.well-known/openid-configuration",
 	} {
 		asReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 		if err != nil {
@@ -305,49 +362,62 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string) (oauthMetad
 		decErr := json.NewDecoder(asResp.Body).Decode(&meta)
 		asResp.Body.Close()
 		if asResp.StatusCode == http.StatusOK && decErr == nil && meta.AuthorizationEndpoint != "" && meta.TokenEndpoint != "" {
+			meta.DiscoveredScope = headerScope
 			return meta, nil
 		}
 	}
 	return oauthMetadata{}, fmt.Errorf("could not discover OAuth 2.1 metadata at %s", serverURL)
 }
 
-func registerPKCEClient(ctx context.Context, regEndpoint, redirectURI string) (string, error) {
-	payload, _ := json.Marshal(map[string]any{
+func registerPKCEClient(ctx context.Context, meta oauthMetadata, redirectURI string) (string, string, error) {
+	body := map[string]any{
 		"client_name":                "RakitKode",
 		"redirect_uris":              []string{redirectURI},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"token_endpoint_auth_method": "none",
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, regEndpoint, bytes.NewReader(payload))
+		"token_endpoint_auth_method": meta.preferredAuthMethod(),
+	}
+	if scope := meta.effectiveScope(); scope != "" {
+		body["scope"] = scope
+	}
+	payload, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, meta.RegistrationEndpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 12 * time.Second}).Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("dynamic registration status %d", resp.StatusCode)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", "", fmt.Errorf("dynamic registration status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	var res struct {
-		ClientID string `json:"client_id"`
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return res.ClientID, nil
+	if res.ClientID == "" {
+		return "", "", fmt.Errorf("empty client_id in dynamic registration response")
+	}
+	return res.ClientID, res.ClientSecret, nil
 }
 
-func exchangeOAuthCode(ctx context.Context, tokenEndpoint, clientID, code, redirectURI, verifier, serverURL string) (OAuthToken, error) {
+func exchangeOAuthCode(ctx context.Context, tokenEndpoint, clientID, clientSecret, code, redirectURI, verifier, serverURL string) (OAuthToken, error) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"client_id":     {clientID},
 		"code":          {code},
 		"redirect_uri":  {redirectURI},
 		"code_verifier": {verifier},
+	}
+	if clientSecret != "" {
+		form.Set("client_secret", clientSecret)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -386,6 +456,7 @@ func exchangeOAuthCode(ctx context.Context, tokenEndpoint, clientID, code, redir
 		RefreshToken:  raw.RefreshToken,
 		TokenType:     raw.TokenType,
 		ClientID:      clientID,
+		ClientSecret:  clientSecret,
 		TokenEndpoint: tokenEndpoint,
 		ExpiresAt:     exp,
 	}, nil
@@ -398,6 +469,9 @@ func refreshOAuthToken(ctx context.Context, cur OAuthToken) (OAuthToken, error) 
 	}
 	if cur.ClientID != "" {
 		form.Set("client_id", cur.ClientID)
+	}
+	if cur.ClientSecret != "" {
+		form.Set("client_secret", cur.ClientSecret)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cur.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {

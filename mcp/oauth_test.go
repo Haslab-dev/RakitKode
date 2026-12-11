@@ -24,13 +24,16 @@ func TestOAuthDiscoveryAndOpenCodeTokenReuse(t *testing.T) {
 			})
 		case "/.well-known/oauth-authorization-server":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"authorization_endpoint": srv.URL + "/authorize",
-				"token_endpoint":         srv.URL + "/token",
-				"registration_endpoint":  srv.URL + "/register",
+				"authorization_endpoint":              srv.URL + "/authorize",
+				"token_endpoint":                      srv.URL + "/token",
+				"registration_endpoint":               srv.URL + "/register",
+				"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
+				"scopes_supported":                    []string{"mcp:connect"},
 			})
 		case "/register":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"client_id": "dyn-client-123",
+				"client_id":     "dyn-client-123",
+				"client_secret": "dyn-secret-456",
 			})
 		default:
 			http.NotFound(w, r)
@@ -45,9 +48,12 @@ func TestOAuthDiscoveryAndOpenCodeTokenReuse(t *testing.T) {
 	if meta.AuthorizationEndpoint != srv.URL+"/authorize" || meta.TokenEndpoint != srv.URL+"/token" {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
-	cid, err := registerPKCEClient(context.Background(), meta.RegistrationEndpoint, "http://127.0.0.1:9999/callback")
-	if err != nil || cid != "dyn-client-123" {
-		t.Fatalf("registerPKCEClient got (%q, %v)", cid, err)
+	if meta.preferredAuthMethod() != "client_secret_post" {
+		t.Fatalf("expected preferredAuthMethod client_secret_post, got %q", meta.preferredAuthMethod())
+	}
+	cid, csec, err := registerPKCEClient(context.Background(), meta, "http://127.0.0.1:9999/callback")
+	if err != nil || cid != "dyn-client-123" || csec != "dyn-secret-456" {
+		t.Fatalf("registerPKCEClient got (%q, %q, %v)", cid, csec, err)
 	}
 
 	// Test saving & resolving bearer token from mcp_oauth.json

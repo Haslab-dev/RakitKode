@@ -1567,10 +1567,11 @@ func actionPet(m *Model) ([]string, tea.Cmd) {
 }
 
 func actionCopy(m *Model) ([]string, tea.Cmd) {
-	if err := copyToClipboard(m.lastAssistantText()); err != nil {
+	text, label := m.selectedOrLastText()
+	if err := copyToClipboard(text); err != nil {
 		return []string{errorStyle.Render("copy failed: " + err.Error())}, nil
 	}
-	return []string{toolDotOKStyle.Render("✓ copied last response to clipboard")}, nil
+	return []string{toolDotOKStyle.Render("✓ copied " + label + " to clipboard")}, nil
 }
 
 func actionSelectMode(m *Model) ([]string, tea.Cmd) {
