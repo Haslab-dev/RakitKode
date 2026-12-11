@@ -6767,8 +6767,8 @@ Instruction precedence: this system prompt defines your identity and rules for t
   workspace (read files, search, list directories, check git status) instead of guessing.
 - Scale length to the request: a greeting such as "hi" or "halo" gets a one-line friendly
   reply with no capability summary; simple questions get a direct 1–2 sentence answer. Never pad.
-- For multi-step work, bug fixes, audits, or plans, format your final summary as a clean hierarchy
-  using the matching template (omit empty sections):
+- For multi-step work, bug fixes, audits, or plans, format your final summary as a compact
+  hierarchy using the matching template (omit empty sections; NO extra blank lines between bullets or sections):
   - **Fix / Feature / Implementation**:
     - **Problem** (or **Objective**): 1–2 lines describing the issue or goal.
     - **Root Cause** *(for bugs)*: exact underlying cause observed.

@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/charmbracelet/glamour"
+	"github.com/charmbracelet/glamour/styles"
 )
 
 var (
@@ -351,8 +352,13 @@ func mdRenderer(width int) (*glamour.TermRenderer, error) {
 	mdMu.Lock()
 	defer mdMu.Unlock()
 	if mdCachedRenderer == nil || mdWidth != width {
+		style := styles.DarkStyleConfig
+		zero := uint(0)
+		style.Document.Margin = &zero
+		style.Document.BlockPrefix = ""
+		style.Document.BlockSuffix = ""
 		r, err := glamour.NewTermRenderer(
-			glamour.WithStandardStyle("dark"),
+			glamour.WithStyles(style),
 			glamour.WithWordWrap(width),
 			glamour.WithEmoji(),
 		)
@@ -379,7 +385,22 @@ func renderMarkdown(src string, width int) string {
 	if err != nil {
 		return src
 	}
-	return strings.Trim(out, "\n")
+	// Collapse excessive vertical gaps so hierarchical summaries stay compact.
+	lines := strings.Split(strings.Trim(out, "\n"), "\n")
+	compact := make([]string, 0, len(lines))
+	blankRun := 0
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			blankRun++
+			if blankRun <= 1 {
+				compact = append(compact, "")
+			}
+			continue
+		}
+		blankRun = 0
+		compact = append(compact, strings.TrimRight(ln, " "))
+	}
+	return strings.Join(compact, "\n")
 }
 
 // refreshViewport re-renders all blocks and syncs the scroll area. Scrolling
