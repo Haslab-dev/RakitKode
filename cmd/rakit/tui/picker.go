@@ -63,9 +63,13 @@ func buildCatalog(profiles []llm.ProviderProfile, current string) []catalogEntry
 		if !p.Enabled {
 			continue
 		}
-		models := p.SelectedModels
-		if len(models) == 0 {
-			models = p.AvailableModels
+		// Show all fetched/available models (plus any extra selected models).
+		var models []string
+		if len(p.AvailableModels) > 0 {
+			models = append(models, p.AvailableModels...)
+		}
+		for _, sm := range p.SelectedModels {
+			models = append(models, sm)
 		}
 		name := p.Name
 		if name == "" {

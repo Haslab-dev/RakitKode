@@ -59,14 +59,21 @@ func TestProviderWizard_AddFetchEnableDisable(t *testing.T) {
 	msg := cmd()
 	updated, _ := m.Update(msg)
 	m2 := updated.(Model)
-	if len(m2.providerWiz.models) != 2 {
-		t.Fatalf("expected 2 fetched models, got %v (err=%s)", m2.providerWiz.models, m2.providerWiz.fetchErr)
+	if m2.providerWiz.mode != provModeList {
+		t.Fatalf("expected auto-save to provModeList after fetch, got %v (err=%s)", m2.providerWiz.mode, m2.providerWiz.fetchErr)
+	}
+	if len(m2.providerWiz.profiles) == 0 || len(m2.providerWiz.profiles[len(m2.providerWiz.profiles)-1].AvailableModels) != 2 {
+		t.Fatalf("expected all 2 fetched models saved, got %+v", m2.providerWiz.profiles)
 	}
 
-	// Save provider
-	_, _ = m2.handleProviderWizardKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if m2.providerWiz.mode != provModeList {
-		t.Fatalf("expected provModeList after save, got %v", m2.providerWiz.mode)
+	// Shift+Tab cycles reasoning effort
+	m2.cycleReasoningEffort()
+	if m2.effortSet != "low" {
+		t.Fatalf("expected first shift+tab effort 'low', got %q", m2.effortSet)
+	}
+	m2.cycleReasoningEffort()
+	if m2.effortSet != "medium" {
+		t.Fatalf("expected second shift+tab effort 'medium', got %q", m2.effortSet)
 	}
 
 	// Toggle enable/disable via /provider disable & enable

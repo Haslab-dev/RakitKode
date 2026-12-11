@@ -1304,8 +1304,8 @@ func (m Model) renderStatusBar() string {
 	}
 	used := len([]rune(stripAnsi(left))) + len([]rune(stripAnsi(right)))
 	hints := []string{
-		"shift+tab mode · " + selectHint + " · ^Y copy · /help",
-		"shift+tab mode · " + selectHint + " · /help",
+		"shift+tab effort · " + selectHint + " · ^Y copy · /help",
+		"shift+tab effort · " + selectHint + " · /help",
 		"/help commands · /new fresh",
 		"? help",
 		"",

@@ -359,15 +359,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.providerWiz.fetchErr = msg.err.Error()
 			m.providerWiz.statusMsg = "fetch failed: " + msg.err.Error()
 		} else if msg.forWizard {
-			m.providerWiz.models = msg.models
-			m.providerWiz.modelSel = 0
-			m.providerWiz.selected = make(map[string]bool)
-			for i, id := range msg.models {
-				if i < 5 {
-					m.providerWiz.selected[id] = true
+			if len(msg.models) > 0 && m.eng != nil && m.eng.LLM() != nil {
+				name := strings.TrimSpace(m.providerWiz.nameInput)
+				prof := llm.ProviderProfile{
+					ID:              slugifyProviderID(name),
+					Name:            name,
+					APIType:         m.providerWiz.apiType,
+					APIKey:          strings.TrimSpace(m.providerWiz.keyInput),
+					BaseURL:         strings.TrimSpace(m.providerWiz.urlInput),
+					Enabled:         true,
+					AvailableModels: msg.models,
+					SelectedModels:  msg.models,
 				}
+				if _, err := m.eng.LLM().UpsertProviderProfile(prof); err != nil {
+					m.providerWiz.statusMsg = "save error: " + err.Error()
+					m.providerWiz.models = msg.models
+				} else {
+					m.providerWiz.mode = provModeList
+					m.providerWiz.statusMsg = fmt.Sprintf("saved %s (%d models)", prof.Name, len(msg.models))
+					m.refreshEnvCache()
+					m.reloadProviderWizardList()
+				}
+			} else {
+				m.providerWiz.models = msg.models
+				m.providerWiz.modelSel = 0
+				m.providerWiz.selected = make(map[string]bool)
+				m.providerWiz.statusMsg = "no models returned — enter model IDs manually"
 			}
-			m.providerWiz.statusMsg = fmt.Sprintf("fetched %d models", len(msg.models))
 		} else {
 			m.providerWiz.statusMsg = fmt.Sprintf("refreshed %d models", len(msg.models))
 			m.reloadProviderWizardList()
@@ -655,7 +673,7 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 
 	switch key {
 	case "shift+tab", "backtab":
-		m.cyclePermissionMode()
+		m.cycleReasoningEffort()
 		return true, nil
 	case "pgup", "ctrl+b":
 		m.viewport.PageUp()
@@ -812,6 +830,34 @@ func (m *Model) cyclePermissionMode() {
 		return
 	}
 	m.appendBlock(statusStyle.Render("● permission: " + next))
+}
+
+func (m *Model) cycleReasoningEffort() {
+	if m.eng == nil {
+		return
+	}
+	order := []string{"", "low", "medium", "high"}
+	cur := strings.ToLower(strings.TrimSpace(m.effortSet))
+	if cur == "" && m.eng.LLM() != nil {
+		cur = strings.ToLower(strings.TrimSpace(m.eng.LLM().ActiveReasoningEffort()))
+	}
+	if cur == "off" || cur == "none" {
+		cur = ""
+	}
+	next := "low"
+	for i, eff := range order {
+		if eff == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	m.eng.ReasoningEffort(next)
+	m.effortSet = next
+	label := next
+	if label == "" {
+		label = "off (default)"
+	}
+	m.status = "effort → " + label
 }
 
 // Escape patterns matching terminal cursor-position reports (CPR / DSR responses),
