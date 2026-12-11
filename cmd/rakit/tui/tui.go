@@ -100,9 +100,10 @@ type Model struct {
 	pendingAsk *askState
 
 	// slash menu state
-	menuOpen     bool
-	menuItems    []slashItem
-	menuSelected int
+	menuOpen      bool
+	menuItems     []slashItem
+	menuSelected  int
+	menuNavigated bool
 	// pendingSlashArgs holds the argument words of the slash command being
 	// dispatched (set by handleSlashInput, read by command actions).
 	pendingSlashArgs []string

@@ -213,23 +213,22 @@ func (m *Model) handleProviderWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "1":
 			pw.typeSel = 0
 			pw.apiType = "openai"
-			pw.urlInput = "https://api.openai.com/v1"
+			pw.urlInput = ""
 			pw.mode = provModeName
 			return true, nil
 		case "2":
 			pw.typeSel = 1
 			pw.apiType = "anthropic"
-			pw.urlInput = "https://api.anthropic.com/v1"
+			pw.urlInput = ""
 			pw.mode = provModeName
 			return true, nil
 		case "enter":
 			if pw.typeSel == 1 {
 				pw.apiType = "anthropic"
-				pw.urlInput = "https://api.anthropic.com/v1"
 			} else {
 				pw.apiType = "openai"
-				pw.urlInput = "https://api.openai.com/v1"
 			}
+			pw.urlInput = ""
 			pw.mode = provModeName
 			return true, nil
 		}

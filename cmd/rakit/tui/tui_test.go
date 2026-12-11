@@ -327,6 +327,37 @@ func TestSlashCommandsRun(t *testing.T) {
 	}
 }
 
+func TestSlashMenuEnterExecutesHighlightedCommand(t *testing.T) {
+	m := resize(newTestModel(t), 100, 30)
+	m.textarea.SetValue("/mode")
+	m.openSlashMenu("")
+	// Navigate to /help while textarea has "/mode", then press enter.
+	helpIdx := -1
+	for i, it := range m.menuItems {
+		if it.text == "/help" {
+			helpIdx = i
+			break
+		}
+	}
+	if helpIdx < 0 {
+		t.Fatalf("expected /help in menuItems, got %+v", m.menuItems)
+	}
+	m.menuSelected = helpIdx
+	m.menuNavigated = true
+
+	_ = m.menuEnter("enter")
+	foundHelp := false
+	for _, b := range m.transcript {
+		if strings.Contains(b.content, "commands") {
+			foundHelp = true
+			break
+		}
+	}
+	if !foundHelp {
+		t.Fatalf("expected pressing enter on highlighted /help (while textarea had /mode) to run /help, not /mode")
+	}
+}
+
 func TestNewSlashCommandsWithoutEngine(t *testing.T) {
 	m := resize(newTestModel(t), 80, 24)
 	for _, name := range []string{"/mcp", "/skills", "/tools", "/status", "/compact", "/effort"} {

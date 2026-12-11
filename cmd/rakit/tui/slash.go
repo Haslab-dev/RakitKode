@@ -205,6 +205,7 @@ type slashItem struct {
 func (m *Model) openSlashMenu(query string) {
 	m.menuItems = m.filterCommands(query)
 	m.menuSelected = 0
+	m.menuNavigated = false
 	m.menuOpen = len(m.menuItems) > 0
 }
 
@@ -243,6 +244,7 @@ func (m *Model) moveMenuSelection(delta int) {
 	if !m.menuOpen || len(m.menuItems) == 0 {
 		return
 	}
+	m.menuNavigated = true
 	m.menuSelected += delta
 	if m.menuSelected < 0 {
 		m.menuSelected = 0
@@ -253,21 +255,33 @@ func (m *Model) moveMenuSelection(delta int) {
 }
 
 // menuEnter applies enter/tab on the open menu. Tab completes the highlighted
-// command into the input; enter runs the command when the typed input already
-// names one exactly, otherwise it selects the highlighted completion.
+// command into the input; enter executes the highlighted command (or the typed
+// command+args when the user did not arrow-navigate away).
 func (m *Model) menuEnter(key string) tea.Cmd {
 	value := m.textarea.Value()
 	m.textarea.Reset()
+	chosen := ""
+	if m.menuSelected >= 0 && m.menuSelected < len(m.menuItems) {
+		chosen = m.menuItems[m.menuSelected].text
+	}
+	navigated := m.menuNavigated
+	m.menuOpen = false
+	m.menuNavigated = false
+
 	if key == "tab" {
-		if m.menuSelected < len(m.menuItems) {
-			m.textarea.SetValue(m.menuItems[m.menuSelected].text + " ")
-			m.menuOpen = false
+		if chosen != "" {
+			m.textarea.SetValue(chosen + " ")
+			if chosen == "/model" {
+				m.openModelPicker("")
+			}
 		}
 		return nil
 	}
+
 	typed := strings.TrimSpace(value)
+	fields := strings.Fields(typed)
 	exact := false
-	if fields := strings.Fields(typed); len(fields) > 0 {
+	if len(fields) > 0 {
 		for _, c := range slashCommands {
 			if fields[0] == c.name {
 				exact = true
@@ -275,17 +289,24 @@ func (m *Model) menuEnter(key string) tea.Cmd {
 			}
 		}
 	}
-	if exact {
-		m.textarea.Reset()
-		m.menuOpen = false
-		m.appendBlock(userStyle.Render("❯ ") + typed)
-		return m.runSlashInput(typed)
+
+	cmdToRun := chosen
+	if !navigated && exact && len(fields) > 1 {
+		cmdToRun = typed
+	} else if !navigated && exact && chosen == "" {
+		cmdToRun = typed
 	}
-	if m.menuSelected < len(m.menuItems) {
-		m.textarea.SetValue(m.menuItems[m.menuSelected].text + " ")
+	if cmdToRun == "" {
+		return nil
 	}
-	m.menuOpen = false
-	return nil
+	if cmdToRun == "/model" {
+		m.textarea.SetValue("/model ")
+		m.openModelPicker("")
+		m.syncLayout()
+		return nil
+	}
+	m.appendBlock(userStyle.Render("❯ ") + cmdToRun)
+	return m.runSlashInput(cmdToRun)
 }
 
 // handleSlashInput interprets a "/..." submission. It returns transcript

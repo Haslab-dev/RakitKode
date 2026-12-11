@@ -175,3 +175,26 @@ func TestUpdateProviderKeyAndBaseURL(t *testing.T) {
 		t.Fatalf("expected trimmed updated baseURL, got %q", cfg.BaseURL)
 	}
 }
+
+func TestSetActiveModelByIDNeverClobbersCustomToOpenAI(t *testing.T) {
+	c := NewLLMClient(t.TempDir())
+	_, err := c.UpsertProviderProfile(ProviderProfile{
+		ID:              "my-proxy",
+		Name:            "My Proxy",
+		APIKey:          "sk-custom-key",
+		BaseURL:         "https://my-gateway.example/v1",
+		Enabled:         true,
+		AvailableModels: []string{"openai/gpt-4o", "claude-sonnet-4"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetActiveModel("my-proxy", "claude-sonnet-4")
+
+	// Switching to "openai/gpt-4o" must stay on my-proxy and never fall back to api.openai.com.
+	c.SetActiveModelByID("openai/gpt-4o")
+	cfg := c.GetConfig()
+	if cfg.ProviderID != "my-proxy" || cfg.BaseURL != "https://my-gateway.example/v1" || cfg.APIKey != "sk-custom-key" {
+		t.Fatalf("custom profile clobbered to %+v", cfg)
+	}
+}

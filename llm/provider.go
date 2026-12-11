@@ -1356,6 +1356,23 @@ func (c *LLMClient) SetActiveModelByID(fullID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// 0. If fullID (e.g. "openai/gpt-4o" on a custom gateway) is listed directly
+	// in any enabled profile's model catalog, bind to that profile with fullID intact.
+	for i := range c.profiles {
+		p := &c.profiles[i]
+		if !p.Enabled {
+			continue
+		}
+		if profileListsModel(p.AvailableModels, p.ID, fullID) || profileListsModel(p.SelectedModels, p.ID, fullID) {
+			c.providerID = p.ID
+			c.apiKey = p.APIKey
+			c.baseURL = p.BaseURL
+			c.model = fullID
+			c.persistActiveLocked()
+			return
+		}
+	}
+
 	// Match the longest provider prefix in known profiles.
 	var best *ProviderProfile
 	for i := range c.profiles {
@@ -1379,11 +1396,10 @@ func (c *LLMClient) SetActiveModelByID(fullID string) {
 	if best == nil {
 		log.Printf("[llm] SetActiveModelByID: %q matches no profile; keeping active binding provider=%s model=%s base=%s",
 			providerID, c.providerID, c.model, c.baseURL)
-		// No user profile: fall back to a built-in provider, using its
-		// standard environment key. This makes `--model deepseek/...`
-		// work with just DEEPSEEK_API_KEY set.
+		// Only fall back to a built-in provider when its env key is actually set
+		// (never silently clobber a custom gateway to api.openai.com with an empty key).
 		sp, ok := SupportedProviders[providerID]
-		if !ok {
+		if !ok || (sp.RequiresKey && os.Getenv(sp.EnvKey) == "") {
 			return
 		}
 		c.providerID = providerID
@@ -1608,7 +1624,7 @@ func (c *LLMClient) FetchModelsWithType(ctx context.Context, apiKey string, base
 		reqURL = baseURL + "/api/tags"
 	} else {
 		if baseURL == "" {
-			baseURL = "https://api.openai.com/v1"
+			return nil, fmt.Errorf("base URL is required to fetch models")
 		}
 		if strings.HasSuffix(baseURL, "/models") {
 			reqURL = baseURL
