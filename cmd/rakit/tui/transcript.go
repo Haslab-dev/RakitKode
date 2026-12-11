@@ -1194,9 +1194,19 @@ func (m Model) renderAskBox() string {
 		}
 		rows = append(rows, fmt.Sprintf("  %s %d) %s", marker, i+1, opt))
 	}
-	hint := "1-9 answer · enter confirm"
+	if len(q.Options) > 0 && len(q.Options) < 9 {
+		rows = append(rows, statusStyle.Render(fmt.Sprintf("    %d) Other (write custom answer)", len(q.Options)+1)))
+	} else if len(q.Options) >= 9 {
+		rows = append(rows, statusStyle.Render("    c) Other (write custom answer)"))
+	}
+	if a.writing || len(q.Options) == 0 {
+		rows = append(rows, menuRowSelectedStyle.Render("  Custom answer: "+a.customText+"▌"))
+		rows = append(rows, statusStyle.Render("type answer · enter submit · esc back"))
+		return askBoxStyle.Render(strings.Join(rows, "\n"))
+	}
+	hint := "1-9 answer · c/0 write custom · enter confirm"
 	if q.Multi {
-		hint = "1-9 toggle (pick all) · enter confirm"
+		hint = "1-9 toggle · c/0 write custom · enter confirm"
 	}
 	rows = append(rows, statusStyle.Render(hint))
 	return askBoxStyle.Render(strings.Join(rows, "\n"))

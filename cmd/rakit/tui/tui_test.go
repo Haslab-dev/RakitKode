@@ -284,6 +284,22 @@ func TestAskPromptNumberKeysAnswer(t *testing.T) {
 	if m.pendingAsk != nil {
 		t.Fatal("answering the only question should clear the ask prompt")
 	}
+
+	// Test write-in custom answer via "3" ("Other")
+	m.pendingAsk = newAskState([]tools.AskQuestion{{
+		ID:       "q2",
+		Question: "which db?",
+		Options:  []string{"postgres", "sqlite"},
+	}})
+	_ = m.interceptAskKey("3")
+	if !m.pendingAsk.writing {
+		t.Fatal("expected pressing len(Options)+1 to enter write-in mode")
+	}
+	_ = m.interceptAskKeyMsg(tea.KeyPressMsg{Code: 'd', Text: "duckdb"})
+	_ = m.interceptAskKeyMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.pendingAsk != nil {
+		t.Fatal("submitting custom write-in answer should complete the ask prompt")
+	}
 }
 
 func TestSlashCommandsRun(t *testing.T) {

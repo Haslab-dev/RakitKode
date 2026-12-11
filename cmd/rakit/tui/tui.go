@@ -544,7 +544,7 @@ func (m *Model) interceptKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "ctrl+c", "ctrl+d":
 			return true, tea.Quit
 		}
-		return true, m.interceptAskKey(key)
+		return true, m.interceptAskKeyMsg(msg)
 	}
 
 	// Model picker: arrows/enter/esc handled here; letters fall through to
@@ -1029,15 +1029,68 @@ func (m *Model) respondApproval(approve, autoAll bool) {
 	m.pendingApproval = nil
 }
 
-// interceptAskKey applies a key to the current pending question. Every key is
-// consumed while the ask prompt is open.
+// interceptAskKey applies a key string to the current pending question (test helper).
 func (m *Model) interceptAskKey(key string) tea.Cmd {
+	msg := tea.KeyPressMsg{Text: key}
+	if len(key) == 1 {
+		msg.Code = rune(key[0])
+	}
+	return m.interceptAskKeyMsg(msg)
+}
+
+// interceptAskKeyMsg applies a key press to the current pending question. Every key is
+// consumed while the ask prompt is open.
+func (m *Model) interceptAskKeyMsg(msg tea.KeyPressMsg) tea.Cmd {
 	a := m.pendingAsk
 	if a == nil || a.qi >= len(a.questions) {
 		m.pendingAsk = nil
 		return nil
 	}
 	q := a.questions[a.qi]
+	key := msg.String()
+
+	if a.writing || len(q.Options) == 0 {
+		switch key {
+		case "esc":
+			if len(q.Options) > 0 {
+				a.writing = false
+				a.customText = ""
+				m.refreshViewport()
+			}
+			return nil
+		case "backspace":
+			a.customText = trimLastRune(a.customText)
+			m.refreshViewport()
+			return nil
+		case "enter":
+			custom := strings.TrimSpace(a.customText)
+			if custom == "" {
+				return nil
+			}
+			if q.Multi {
+				a.picks[q.ID] = toggleOption(a.picks[q.ID], custom)
+				a.writing = false
+				a.customText = ""
+			} else {
+				a.picks[q.ID] = []string{custom}
+				a.writing = false
+				a.customText = ""
+				m.advanceAsk()
+			}
+			m.refreshViewport()
+			return nil
+		default:
+			if key == "space" {
+				a.customText += " "
+				m.refreshViewport()
+			} else if msg.Text != "" {
+				a.customText += msg.Text
+				m.refreshViewport()
+			}
+			return nil
+		}
+	}
+
 	if n := digit(key); n >= 1 && n <= len(q.Options) {
 		if q.Multi {
 			a.picks[q.ID] = toggleOption(a.picks[q.ID], q.Options[n-1])
@@ -1045,6 +1098,11 @@ func (m *Model) interceptAskKey(key string) tea.Cmd {
 			a.picks[q.ID] = []string{q.Options[n-1]}
 			m.advanceAsk()
 		}
+		m.refreshViewport()
+		return nil
+	} else if (n > 0 && n == len(q.Options)+1) || key == "0" || key == "c" || key == "o" {
+		a.writing = true
+		a.customText = ""
 		m.refreshViewport()
 		return nil
 	}
@@ -1309,7 +1367,7 @@ func (m *Model) overlayHeight() int {
 		n += len(m.pendingApproval) + 5 // title + hint + border + padding
 	}
 	if m.pendingAsk != nil && m.pendingAsk.qi < len(m.pendingAsk.questions) {
-		n += len(m.pendingAsk.questions[m.pendingAsk.qi].Options) + 7
+		n += len(m.pendingAsk.questions[m.pendingAsk.qi].Options) + 9
 	}
 	if m.pickerOpen {
 		rows := len(m.picker.view)
@@ -1559,7 +1617,9 @@ type askState struct {
 	questions []tools.AskQuestion
 	qi        int
 	// picks maps question id → selected options.
-	picks map[string][]string
+	picks      map[string][]string
+	writing    bool
+	customText string
 }
 
 func newAskState(qs []tools.AskQuestion) *askState {
