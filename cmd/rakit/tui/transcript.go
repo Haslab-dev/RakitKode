@@ -31,7 +31,7 @@ var (
 			Foreground(lipgloss.Color("212"))
 
 	statusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#6e738d"))
+			Foreground(lipgloss.Color("#838ba7"))
 
 	userStyle = lipgloss.NewStyle().
 			Foreground(colorAccent).
@@ -39,26 +39,26 @@ var (
 
 	userCardStyle = lipgloss.NewStyle().
 			Border(lipgloss.ThickBorder(), false, false, false, true).
-			BorderForeground(colorAccent).
+			BorderForeground(colorUserRail).
 			Background(colorSurface).
 			Foreground(colorText).
-			Padding(0, 1)
+			Padding(1, 2)
 
 	reasoningStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#6e738d")).
+			Foreground(lipgloss.Color("#838ba7")).
 			Italic(true)
 
 	toolStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#eed49f"))
+			Foreground(lipgloss.Color("#e5c890"))
 
 	toolErrStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ed8796"))
+			Foreground(lipgloss.Color("#e78284"))
 
 	mcpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#c6a0f6"))
+			Foreground(lipgloss.Color("#ca9ee6"))
 
 	errorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ed8796")).
+			Foreground(lipgloss.Color("#e78284")).
 			Bold(true)
 
 	borderStyle = lipgloss.NewStyle().
@@ -316,12 +316,16 @@ func (m *Model) closeStream() {
 // markdownWidth is the wrap width for assistant markdown: the viewport
 // width minus a small gutter, clamped to a readable minimum.
 func (m *Model) markdownWidth() int {
-	w := m.width - 8
-	if w < 40 {
-		w = 40
+	base := m.mainWidth()
+	if base <= 0 {
+		base = m.width
 	}
-	if w > 120 {
-		w = 120
+	w := base - 6
+	if w < 32 {
+		w = 32
+	}
+	if w > 110 {
+		w = 110
 	}
 	return w
 }
@@ -364,28 +368,30 @@ func mdRenderer(width int) (*glamour.TermRenderer, error) {
 	if mdCachedRenderer == nil || mdWidth != width {
 		style := styles.DarkStyleConfig
 		zero := uint(0)
+		white := "#ffffff"
 		style.Document.Margin = &zero
 		style.Document.BlockPrefix = ""
 		style.Document.BlockSuffix = ""
-		style.Document.Color = strPtr("#E2E8F0")
+		style.Document.Color = &white
+		style.Document.Color = strPtr("#ffffff")
 
-		style.H1.Color = strPtr("#F38BA8")
+		style.H1.Color = strPtr("#ef9f76")
 		style.H1.Bold = boolPtr(true)
-		style.H2.Color = strPtr("#8AADF4")
+		style.H2.Color = strPtr("#ef9f76")
 		style.H2.Bold = boolPtr(true)
-		style.H3.Color = strPtr("#8BD5CA")
+		style.H3.Color = strPtr("#f4b8e4")
 		style.H3.Bold = boolPtr(true)
-		style.H4.Color = strPtr("#C6A0F6")
+		style.H4.Color = strPtr("#ca9ee6")
 		style.H4.Bold = boolPtr(true)
-		style.Strong.Color = strPtr("#F8FAFC")
+		style.Strong.Color = strPtr("#f4b8e4")
 		style.Strong.Bold = boolPtr(true)
-		style.Emph.Color = strPtr("#EED49F")
+		style.Emph.Color = strPtr("#e5c890")
 		style.Emph.Italic = boolPtr(true)
-		style.Code.Color = strPtr("#EED49F")
-		style.Code.BackgroundColor = strPtr("#24273A")
-		style.Link.Color = strPtr("#8AADF4")
-		style.LinkText.Color = strPtr("#8AADF4")
-		style.BlockQuote.Color = strPtr("#A5ADCB")
+		style.Code.Color = strPtr("#81c8be")
+		style.Code.BackgroundColor = strPtr("#3e4153")
+		style.Link.Color = strPtr("#8caaee")
+		style.LinkText.Color = strPtr("#8caaee")
+		style.BlockQuote.Color = strPtr("#a5adce")
 
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(style),
@@ -441,15 +447,56 @@ func renderMarkdown(src string, width int) string {
 func (m *Model) refreshViewport() {
 	var sb strings.Builder
 	for i := range m.transcript {
-		sb.WriteString(m.renderBlock(i))
-		sb.WriteString("\n")
+		rendered := m.renderBlock(i)
+		if rendered == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(rendered)
 	}
-	content := strings.TrimSuffix(sb.String(), "\n")
+	content := sb.String()
+	if content == m.lastViewportContent {
+		// Identical content: skip re-splitting and re-measuring. Pinning is
+		// still re-applied because a resize changes the height without
+		// changing the text, and GotoBottom is idempotent when the text is
+		// unchanged, so this cannot make the view creep.
+		if m.stuckBottom {
+			m.viewport.GotoBottom()
+		}
+		return
+	}
+	oldOffset := m.viewport.YOffset()
+	m.lastViewportContent = content
 	m.viewportLines = strings.Split(content, "\n")
 	m.viewport.SetContent(content)
 	if m.stuckBottom {
 		m.viewport.GotoBottom()
+		return
 	}
+	m.viewport.SetYOffset(oldOffset)
+}
+
+// hasViewportAnimation reports whether a block currently inside the viewport
+// embeds the tick-driven spinner, and therefore needs the transcript rebuilt on
+// every tick. When nothing inside the viewport animates, a tick only moves
+// header chrome that View() re-renders anyway, so rebuilding the whole
+// transcript per tick was wasted work that dropped frames.
+func (m *Model) hasViewportAnimation() bool {
+	if !m.busy {
+		return false
+	}
+	for i := range m.transcript {
+		b := &m.transcript[i]
+		if b.kind == blockTool && b.tool != nil && b.tool.state == toolRunning {
+			return true
+		}
+		if b.kind == blockReasoning && !b.sealed {
+			return true
+		}
+	}
+	return false
 }
 
 // activityLine is the single activity indicator shown just above the input,
@@ -584,11 +631,32 @@ func (m *Model) renderBlock(i int) string {
 }
 
 func renderUserMessage(text string, width int) string {
+	if idx := strings.Index(text, "\n\n<goal_directive>"); idx != -1 {
+		text = strings.TrimSpace(text[:idx])
+	} else if idx := strings.Index(text, "<goal_directive>"); idx != -1 {
+		text = strings.TrimSpace(text[:idx])
+	}
+	if idx := strings.Index(text, "\n\nReferenced context:\n"); idx != -1 {
+		prompt := strings.TrimSpace(text[:idx])
+		rest := text[idx+len("\n\nReferenced context:\n"):]
+		var paths []string
+		for _, line := range strings.Split(rest, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "@") && strings.HasSuffix(t, ":") {
+				paths = append(paths, strings.TrimSuffix(t, ":"))
+			}
+		}
+		if len(paths) > 0 {
+			text = prompt + "\n\n" + lipgloss.NewStyle().Foreground(colorMuted).Render("📎 "+strings.Join(paths, ", "))
+		} else {
+			text = prompt
+		}
+	}
 	w := width - 2
 	if w < 20 {
 		w = 20
 	}
-	return userCardStyle.Width(w).Render(text)
+	return userCardStyle.Width(w).Render(strings.TrimSpace(text))
 }
 
 // reasoningTailLines is how many lines of a streaming reasoning block render
@@ -687,26 +755,21 @@ func (m *Model) renderToolBlock(i int) string {
 		head += "…"
 	}
 	nameStyle := toolNameStyle
-	badge := ""
 	switch t.callKind {
 	case "mcp":
 		nameStyle = mcpStyle
-		badge = mcpPillStyle.Render("⚡ MCP") + " "
 	case "skill":
 		nameStyle = brandStyle
-		badge = statusPillStyle.Render("✦ SKILL") + " "
 	case "subagent":
 		nameStyle = headerStyle
-		badge = modePlanPillStyle.Render("◈ SUBAGENT") + " "
 	default:
 		if t.mcp {
 			nameStyle = mcpStyle
-			badge = mcpPillStyle.Render("⚡ MCP") + " "
 		}
 	}
-	line := dot + " " + badge + nameStyle.Render(head) + statusStyle.Render(t.argsText)
+	line := dot + " " + nameStyle.Render(head) + statusStyle.Render(m.truncateWidth(t.argsText))
 	if t.dur > 0 {
-		line += statusStyle.Render("  (" + t.dur.String() + ")")
+		line += statusStyle.Render(" (" + t.dur.String() + ")")
 	}
 
 	// Running calls have no result yet.
@@ -715,10 +778,10 @@ func (m *Model) renderToolBlock(i int) string {
 	}
 
 	body := strings.TrimSpace(t.result)
-	if body == "" {
-		body = "(no output)"
-	}
 	if t.isErr {
+		if body == "" {
+			body = "failed"
+		}
 		return line + "\n" + toolErrStyle.Render("  ✗ "+m.truncateWidth(oneLine(body)))
 	}
 
@@ -729,30 +792,28 @@ func (m *Model) renderToolBlock(i int) string {
 	}
 
 	if t.expanded {
-		text := t.result
-		if len(text) > maxToolVerbose {
-			text = text[:maxToolVerbose] + "\n… output truncated"
+		if body == "" {
+			body = "(no output)"
+		} else {
+			body = t.result
 		}
-		return line + "\n" + m.renderCodeBlock(text, 2000)
+		if len(body) > maxToolVerbose {
+			body = body[:maxToolVerbose] + "\n… output truncated"
+		}
+		return line + "\n" + m.renderCodeBlock(body, 2000)
 	}
 
+	// Agy CLI style: compact 1-line preview when collapsed.
 	lines := nonEmptyLines(body)
-	show := lines
-	if len(show) > 3 {
-		show = show[:3]
-	}
-	var sb strings.Builder
-	for i, ln := range show {
-		mark := "  ⎿ "
-		if i > 0 {
-			mark = "    "
+	if len(lines) > 0 {
+		preview := m.truncateWidth(lines[0])
+		if extra := len(lines) - 1; extra > 0 {
+			line += "\n" + resultMarkStyle.Render("  ⎿ ") + resultStyle.Render(preview) + statusStyle.Render(fmt.Sprintf("  … + %d more (ctrl+o to expand)", extra))
+		} else {
+			line += "\n" + resultMarkStyle.Render("  ⎿ ") + resultStyle.Render(preview)
 		}
-		sb.WriteString("\n" + resultMarkStyle.Render(mark) + resultStyle.Render(m.truncateWidth(ln)))
 	}
-	if extra := len(lines) - len(show); extra > 0 {
-		sb.WriteString(statusStyle.Render(fmt.Sprintf("\n    … + %d more (ctrl+o to expand)", extra)))
-	}
-	return line + sb.String()
+	return line
 }
 
 // renderCodeBlock renders expanded tool output with line numbers and a subtle
@@ -958,7 +1019,7 @@ func (m *Model) hydrateTranscript() {
 		case "user":
 			for _, b := range msg.Content {
 				if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-					m.appendBlock(renderUserMessage(sanitizeUserText(b.Text), m.markdownWidth()))
+					m.appendBlock(renderUserMessage(sanitizeUserText(b.Text), m.markdownWidth()+2))
 				}
 			}
 		case "assistant":
