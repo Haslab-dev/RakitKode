@@ -2665,6 +2665,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				volatileParts = append(volatileParts, "(MANDATORY: A goal is active but no tasks exist yet. You MUST call update_tasks as your first tool call to decompose this goal into a sequential task checklist.)")
 			}
 		}
+		if turnNum > 1 || isFinalSummaryStep || hasEditedInTurn || turnHasGoal {
+			volatileParts = append(volatileParts, "Final response format (when concluding): use compact bullets with **Problem** (or **Objective**), **Solution** (or **Findings** / **Plan**), **Key Gotchas**, and **Verified** (omit empty sections, no extra blank lines).")
+		}
 		log.Printf("[agent:%s] turn %d: offering %d tools (jevRouted=%v tier=%s)", sessionID, turnNum, len(toolDefs), jevRouted, turnTier)
 
 		volatileContent := ""
