@@ -23,15 +23,16 @@ type skillsWizard struct {
 	open bool
 	mode skillsWizardMode
 
-	all       []skills.Skill
-	view      []skills.Skill
-	filter    string
-	sel       int
-	sourceIn  string
-	scope     string // "workspace" or "global"
-	busy      bool
-	statusMsg string
-	errMsg    string
+	all          []skills.Skill
+	view         []skills.Skill
+	filter       string
+	sel          int
+	detailScroll int
+	sourceIn     string
+	scope        string // "workspace" or "global"
+	busy         bool
+	statusMsg    string
+	errMsg       string
 }
 
 type skillInstalledMsg struct {
@@ -123,6 +124,7 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			return true, nil
 		case "enter":
 			if sw.sel < len(sw.view) {
+				sw.detailScroll = 0
 				sw.mode = skillModeDetail
 			}
 			return true, nil
@@ -163,7 +165,25 @@ func (m *Model) handleSkillsWizardKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 
 	case skillModeDetail:
 		switch key {
+		case "up", "ctrl+p":
+			if sw.detailScroll > 0 {
+				sw.detailScroll--
+			}
+			return true, nil
+		case "down", "ctrl+n":
+			sw.detailScroll++
+			return true, nil
+		case "pgup":
+			sw.detailScroll -= 6
+			if sw.detailScroll < 0 {
+				sw.detailScroll = 0
+			}
+			return true, nil
+		case "pgdown":
+			sw.detailScroll += 6
+			return true, nil
 		case "esc", "enter", "q":
+			sw.detailScroll = 0
 			sw.mode = skillModeList
 			return true, nil
 		}
@@ -213,16 +233,27 @@ func (m Model) renderSkillsWizard() string {
 	if !sw.open {
 		return ""
 	}
+	boxW := m.mainWidth() - 6
+	if boxW < 48 {
+		boxW = 48
+	}
+	if boxW > 112 {
+		boxW = 112
+	}
+
 	var rows []string
 	switch sw.mode {
 	case skillModeList:
-		title := fmt.Sprintf("skills (%d)", len(sw.view))
+		title := fmt.Sprintf("skills (%d/%d)", len(sw.view), len(sw.all))
+		if len(sw.view) > 0 {
+			title = fmt.Sprintf("skills (%d/%d · %d/%d)", sw.sel+1, len(sw.view), len(sw.view), len(sw.all))
+		}
 		if sw.filter != "" {
-			title += "  filter: " + sw.filter
+			title += "  ·  filter: " + sw.filter
 		}
 		rows = append(rows, headerStyle.Render(title))
 		if len(sw.view) == 0 {
-			rows = append(rows, statusStyle.Render("  no matching skills — press 'i' to install one"))
+			rows = append(rows, statusStyle.Render("  no matching skills — press 'a' to install or 'i' to import"))
 		} else {
 			maxShow := 10
 			start := sw.sel - maxShow/2
@@ -237,54 +268,93 @@ func (m Model) renderSkillsWizard() string {
 					start = 0
 				}
 			}
+			if start > 0 {
+				rows = append(rows, statusStyle.Render(fmt.Sprintf("  ↑ %d more", start)))
+			}
+			nameCol := 24
+			scopeCol := 8 // e.g. "[global]"
+			descW := boxW - nameCol - scopeCol - 6
+			if descW < 16 {
+				descW = 16
+			}
 			for i := start; i < end; i++ {
 				s := sw.view[i]
 				cursor, style := "  ", menuRowStyle
 				if i == sw.sel {
 					cursor, style = "❯ ", menuRowSelectedStyle
 				}
-				desc := s.Description
-				if len(desc) > 52 {
-					desc = desc[:49] + "…"
+				name := truncate(s.Name, nameCol)
+				scopeTag := "global"
+				if s.Scope == "workspace" {
+					scopeTag = "local"
 				}
-				rows = append(rows, style.Render(fmt.Sprintf("%s%-22s [%s]  %s",
-					cursor, s.Name, s.Scope, statusStyle.Render(desc))))
+				desc := truncate(oneLine(s.Description), descW)
+				row := fmt.Sprintf("%s%-*s  %-6s  %s", cursor, nameCol, name, "["+scopeTag+"]", statusStyle.Render(desc))
+				rows = append(rows, style.Render(row))
+			}
+			if end < len(sw.view) {
+				rows = append(rows, statusStyle.Render(fmt.Sprintf("  ↓ %d more", len(sw.view)-end)))
 			}
 		}
 		if sw.statusMsg != "" {
-			rows = append(rows, toolDotOKStyle.Render("  "+sw.statusMsg))
+			rows = append(rows, toolDotOKStyle.Render("  "+truncate(sw.statusMsg, boxW-4)))
 		}
-		rows = append(rows, statusStyle.Render("↑/↓ move · type filter · enter details · i auto-import · a install URL/path · esc close"))
+		rows = append(rows, statusStyle.Render("↑/↓ select · type filter · enter preview · i import · a install · esc close"))
 
 	case skillModeDetail:
 		if sw.sel < len(sw.view) {
 			s := sw.view[sw.sel]
 			rows = append(rows, headerStyle.Render(fmt.Sprintf("skill: %s [%s]", s.Name, s.Scope)))
-			rows = append(rows, menuRowStyle.Render("  "+s.Description))
+			if desc := oneLine(s.Description); desc != "" {
+				for _, dl := range strings.Split(wrapPlainText(desc, boxW-4), "\n") {
+					rows = append(rows, menuRowStyle.Render("  "+dl))
+				}
+			}
 			if s.Path != "" {
-				rows = append(rows, statusStyle.Render("  path: "+s.Path))
+				rows = append(rows, statusStyle.Render("  path: "+truncate(s.Path, boxW-10)))
 			}
-			bodyLines := strings.Split(strings.TrimSpace(s.Body), "\n")
-			if len(bodyLines) > 8 {
-				bodyLines = append(bodyLines[:8], "…")
+			if len(s.Scripts) > 0 {
+				rows = append(rows, statusStyle.Render(fmt.Sprintf("  scripts: %d", len(s.Scripts))))
 			}
-			for _, bl := range bodyLines {
-				rows = append(rows, statusStyle.Render("  "+bl))
+			rendered := renderMarkdown(strings.TrimSpace(s.Body), boxW-6)
+			bodyLines := strings.Split(strings.TrimRight(rendered, "\n"), "\n")
+			maxBody := 12
+			scroll := sw.detailScroll
+			if maxScroll := len(bodyLines) - maxBody; maxScroll <= 0 {
+				scroll = 0
+			} else if scroll > maxScroll {
+				scroll = maxScroll
+			}
+			if scroll < 0 {
+				scroll = 0
+			}
+			end := scroll + maxBody
+			if end > len(bodyLines) {
+				end = len(bodyLines)
+			}
+			if scroll > 0 {
+				rows = append(rows, statusStyle.Render(fmt.Sprintf("  ↑ %d lines above", scroll)))
+			}
+			for _, bl := range bodyLines[scroll:end] {
+				rows = append(rows, "  "+bl)
+			}
+			if end < len(bodyLines) {
+				rows = append(rows, statusStyle.Render(fmt.Sprintf("  ↓ %d more lines", len(bodyLines)-end)))
 			}
 		}
-		rows = append(rows, statusStyle.Render("enter/esc back"))
+		rows = append(rows, statusStyle.Render("↑/↓ scroll · esc/enter back"))
 
 	case skillModeInstall:
 		rows = append(rows, headerStyle.Render("install skill (URL / GitHub / local path)"))
 		rows = append(rows, menuRowStyle.Render("  Scope (tab to switch): "+sw.scope))
-		rows = append(rows, menuRowSelectedStyle.Render("  Source: "+sw.sourceIn+"▌"))
+		rows = append(rows, menuRowSelectedStyle.Render("  Source: "+truncate(sw.sourceIn, boxW-12)+"▌"))
 		if sw.busy {
 			rows = append(rows, statusStyle.Render("  ⏳ "+sw.statusMsg))
 		}
 		if sw.errMsg != "" {
-			rows = append(rows, errorStyle.Render("  "+sw.errMsg))
+			rows = append(rows, errorStyle.Render("  "+truncate(sw.errMsg, boxW-4)))
 		}
 		rows = append(rows, statusStyle.Render("paste GitHub tree/blob URL, raw SKILL.md URL, or local path · enter install · esc back"))
 	}
-	return menuStyle.Render(strings.Join(rows, "\n"))
+	return menuStyle.MaxWidth(m.mainWidth() - 2).Render(strings.Join(rows, "\n"))
 }

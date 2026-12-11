@@ -163,3 +163,23 @@ func TestSkillsWizard_InstallFromLocalPath(t *testing.T) {
 		t.Fatal("expected custom-lint skill to be registered in engine")
 	}
 }
+
+func TestSkillsSlashOpensWizardWithoutTimelineDump(t *testing.T) {
+	e, sessID := setupTestEngineWithMCPAndSkills(t)
+	m := resize(New(e, sessID), 120, 35)
+	before := len(m.transcript)
+
+	lines, _ := m.handleSlashInput("/skills")
+	if len(lines) != 0 {
+		t.Fatalf("expected /skills to not dump skill list to timeline, got %d lines", len(lines))
+	}
+	if !m.skillsWiz.open {
+		t.Fatal("expected /skills to open skills wizard")
+	}
+	if len(m.transcript) != before {
+		t.Fatalf("expected transcript length %d unchanged, got %d", before, len(m.transcript))
+	}
+	if out := m.renderSkillsWizard(); out == "" {
+		t.Fatal("expected rendered skills wizard output")
+	}
+}

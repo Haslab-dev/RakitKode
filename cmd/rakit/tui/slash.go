@@ -1080,6 +1080,7 @@ func actionSkills(m *Model) ([]string, tea.Cmd) {
 	if len(args) == 0 {
 		if m.eng != nil {
 			m.openSkillsWizard()
+			return nil, nil
 		}
 		return skillLines(m, ""), nil
 	}

@@ -119,11 +119,19 @@ func TestSlashFeaturesComplete(t *testing.T) {
 		t.Fatalf("/mcp on failed: %s", onText)
 	}
 
-	// 4. Test /skills list
+	// 4. Test /skills opens wizard (without dumping list onto timeline)
 	lines, _ = m.handleSlashInput("/skills")
-	skillsText := stripAnsi(strings.Join(lines, "\n"))
+	if len(lines) != 0 {
+		t.Fatalf("expected /skills to not dump list to timeline, got %v", lines)
+	}
+	if !m.skillsWiz.open {
+		t.Fatal("/skills should open interactive skills wizard")
+	}
+	m.skillsWiz.filter = "mock-code-audit"
+	m.filterSkillsWizard()
+	skillsText := stripAnsi(m.renderSkillsWizard())
 	if !strings.Contains(skillsText, "mock-code-audit") {
-		t.Fatalf("/skills missing mock-code-audit: %s", skillsText)
+		t.Fatalf("/skills wizard missing mock-code-audit: %s", skillsText)
 	}
 
 	// 5. Test /skills <name> detail
