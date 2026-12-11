@@ -5337,18 +5337,55 @@ func (m *Manager) RespondAsk(sessionID string, answers map[string]any) error {
 	sess.PendingQuestions = nil
 	m.clearJournal(sessionID)
 	b, _ := json.MarshalIndent(answers, "", "  ")
+	resolvePendingAskResult(sess, string(b), false)
 
+	sess.State = StateThinking
+	sess.UpdatedAt = time.Now()
+
+	execCtx, cancel := context.WithCancel(context.Background())
+	m.cancelFuncs[sessionID] = cancel
+
+	m.saveSessionLocked(sessionID)
+	m.mu.Unlock()
+	m.emitSessionUpdate(sessionID)
+	go m.runAgentTurn(execCtx, sessionID)
+	return nil
+}
+
+// DismissAsk cancels a pending `ask` prompt without resuming another LLM turn,
+// recording a synthetic error tool_result so subsequent turns keep valid
+// tool_call/tool_result pairing.
+func (m *Manager) DismissAsk(sessionID string) error {
+	m.mu.Lock()
+	sess, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("session %s not found", sessionID)
+	}
+	sess.PendingQuestions = nil
+	m.clearJournal(sessionID)
+	resolvePendingAskResult(sess, "Ask dismissed by user.", true)
+	sess.State = StateIdle
+	sess.UpdatedAt = time.Now()
+	m.saveSessionLocked(sessionID)
+	m.mu.Unlock()
+
+	m.StopTurn(sessionID)
+	m.emitSessionUpdate(sessionID)
+	return nil
+}
+
+func resolvePendingAskResult(sess *Session, text string, isErr bool) {
 	var foundPendingResult bool
 	var askToolCallID string
 
-	// 1. Search backwards in sess.Messages for the pending ask tool result.
 	for i := len(sess.Messages) - 1; i >= 0; i-- {
 		msg := &sess.Messages[i]
 		if msg.Role == "tool" {
 			for j := range msg.Content {
 				if msg.Content[j].Type == "tool_result" && msg.Content[j].Name == "ask" {
-					msg.Content[j].Text = string(b)
-					msg.Content[j].IsError = false
+					msg.Content[j].Text = text
+					msg.Content[j].IsError = isErr
 					askToolCallID = msg.Content[j].ToolCallID
 					foundPendingResult = true
 					break
@@ -5360,8 +5397,6 @@ func (m *Manager) RespondAsk(sessionID string, answers map[string]any) error {
 		}
 	}
 
-	// 2. If no pending ask tool result was found in sess.Messages,
-	// find the assistant message with the "ask" tool call to get its real ID.
 	if !foundPendingResult {
 		for i := len(sess.Messages) - 1; i >= 0; i-- {
 			msg := &sess.Messages[i]
@@ -5384,13 +5419,12 @@ func (m *Manager) RespondAsk(sessionID string, answers map[string]any) error {
 			ID:   uuid.New().String(),
 			Role: "tool",
 			Content: []ContentBlock{
-				{Type: "tool_result", ToolCallID: askToolCallID, Name: "ask", Text: string(b), IsError: false},
+				{Type: "tool_result", ToolCallID: askToolCallID, Name: "ask", Text: text, IsError: isErr},
 			},
 			Timestamp: time.Now(),
 		})
 	}
 
-	// 3. Clean up any trailing empty assistant messages if present
 	for len(sess.Messages) > 0 {
 		last := sess.Messages[len(sess.Messages)-1]
 		if last.Role == "assistant" && len(last.Content) == 0 {
@@ -5399,18 +5433,6 @@ func (m *Manager) RespondAsk(sessionID string, answers map[string]any) error {
 			break
 		}
 	}
-
-	sess.State = StateThinking
-	sess.UpdatedAt = time.Now()
-
-	execCtx, cancel := context.WithCancel(context.Background())
-	m.cancelFuncs[sessionID] = cancel
-
-	m.saveSessionLocked(sessionID)
-	m.mu.Unlock()
-	m.emitSessionUpdate(sessionID)
-	go m.runAgentTurn(execCtx, sessionID)
-	return nil
 }
 
 // windowTranscript bounds the transcript sent to the LLM so long sessions

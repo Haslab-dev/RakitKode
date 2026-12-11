@@ -1072,11 +1072,13 @@ func (m *Model) interceptAskKeyMsg(msg tea.KeyPressMsg) tea.Cmd {
 	if a.writing || len(q.Options) == 0 {
 		switch key {
 		case "esc":
-			if len(q.Options) > 0 {
+			if a.writing && len(q.Options) > 0 {
 				a.writing = false
 				a.customText = ""
 				m.refreshViewport()
+				return nil
 			}
+			m.dismissAsk()
 			return nil
 		case "backspace":
 			a.customText = trimLastRune(a.customText)
@@ -1126,11 +1128,30 @@ func (m *Model) interceptAskKeyMsg(msg tea.KeyPressMsg) tea.Cmd {
 		m.refreshViewport()
 		return nil
 	}
+	if key == "esc" {
+		m.dismissAsk()
+		return nil
+	}
 	if key == "enter" && len(a.picks[q.ID]) > 0 {
 		m.advanceAsk()
 		return nil
 	}
 	return nil
+}
+
+// dismissAsk closes the pending ask prompt on Esc, returning focus to the
+// composer without triggering another agent turn.
+func (m *Model) dismissAsk() {
+	m.pendingAsk = nil
+	m.busy = false
+	m.cancelRequested = false
+	m.status = "ready"
+	m.appendBlock(toolDotErrStyle.Render("  ✗ ask dismissed (esc)"))
+	if m.mgr != nil {
+		_ = m.mgr.DismissAsk(m.sessionID)
+	}
+	m.syncLayout()
+	m.textarea.Focus()
 }
 
 // advanceAsk moves to the next pending question, or resumes the turn with the
