@@ -414,7 +414,9 @@ func (m *Model) refreshViewport() {
 		sb.WriteString(m.renderBlock(i))
 		sb.WriteString("\n")
 	}
-	m.viewport.SetContent(strings.TrimSuffix(sb.String(), "\n"))
+	content := strings.TrimSuffix(sb.String(), "\n")
+	m.viewportLines = strings.Split(content, "\n")
+	m.viewport.SetContent(content)
 	if m.stuckBottom {
 		m.viewport.GotoBottom()
 	}

@@ -162,6 +162,13 @@ type Model struct {
 	pastedSeq       int
 	attachedImages  []string
 	mouseSelectMode bool
+	selActive       bool
+	selHas          bool
+	selStartX       int
+	selStartY       int
+	selEndX         int
+	selEndY         int
+	viewportLines   []string
 
 	// stuckBottom tracks whether the transcript should follow new output:
 	// true until the user scrolls up, restored by scrolling back down.
@@ -325,7 +332,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.viewport.AtBottom() {
 			m.stuckBottom = true
 		}
+		if m.selActive {
+			m.selEndY = m.viewport.YOffset() + m.viewport.Height() - 1
+			if m.selEndY < 0 {
+				m.selEndY = 0
+			}
+		}
 		return m, cmd
+
+	case tea.MouseClickMsg:
+		m.handleMouseClick(msg)
+		return m, nil
+
+	case tea.MouseMotionMsg:
+		m.handleMouseMotion(msg)
+		return m, nil
+
+	case tea.MouseReleaseMsg:
+		m.handleMouseRelease(msg)
+		return m, nil
 
 	case tea.PasteMsg:
 		if m.providerWiz.open {
@@ -425,10 +450,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reloadSkillsWizardList()
 		}
 		m.syncLayout()
-		return m, nil
-
-	case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseMotionMsg:
-		// Drop click, release, and motion events so they never leak into the textarea
 		return m, nil
 
 	case tea.KeyPressMsg:
@@ -1597,7 +1618,7 @@ func (m Model) View() tea.View {
 
 	header := m.renderHeader()
 
-	body := m.viewport.View()
+	body := m.highlightSelection(m.viewport.View())
 	if len(m.pendingApproval) > 0 {
 		body = lipgloss.JoinVertical(lipgloss.Left, body, m.renderApprovalBox())
 	}
