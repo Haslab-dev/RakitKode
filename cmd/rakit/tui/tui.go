@@ -90,6 +90,7 @@ type Model struct {
 	atSelected int
 	atStart    int
 	fileIndex  []string
+	dirIndex   []string
 
 	// pendingApproval mirrors the session's PendingTools while its state is
 	// awaiting_approval; y/a/n answer via Manager.RespondApproval.
@@ -493,13 +494,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.menuOpen = false
 		}
 	}
+	if !m.menuOpen && !m.pickerOpen {
+		m.updateAtMenu()
+	}
 	if m.textarea.Height() != heightBefore || m.overlayHeight() != overlayBefore {
 		// The input grew, or a menu/picker opened, closed, or filtered:
 		// the footer's height changed, so re-split the vertical space.
 		m.syncLayout()
-	}
-	if !m.menuOpen && !m.pickerOpen {
-		m.updateAtMenu()
 	}
 	return m, tea.Batch(cmds...)
 }
@@ -1328,9 +1329,46 @@ func (m Model) verb() string {
 	return workingVerbs[(m.tick/30)%len(workingVerbs)]
 }
 
+func (m Model) activeOverlay() string {
+	if pw := m.renderProviderWizard(); pw != "" {
+		return pw
+	}
+	if mw := m.renderMCPWizard(); mw != "" {
+		return mw
+	}
+	if sw := m.renderSkillsWizard(); sw != "" {
+		return sw
+	}
+	if sp := m.renderSessionPicker(); sp != "" {
+		return sp
+	}
+	if picker := m.renderModelPicker(); picker != "" {
+		return picker
+	}
+	if at := m.renderAtMenu(); at != "" {
+		return at
+	}
+	if menu := m.renderSlashMenu(); menu != "" {
+		return menu
+	}
+	return ""
+}
+
+func (m Model) renderFooterBox() string {
+	input := m.textarea.View()
+	if bar := m.renderAttachmentBar(); bar != "" {
+		input = lipgloss.JoinVertical(lipgloss.Left, bar, input)
+	}
+	boxW := m.mainWidth() - 2
+	if boxW < 24 {
+		boxW = 24
+	}
+	return m.inputBorderStyle().Width(boxW).Render(input)
+}
+
 // syncLayout sizes the input and the transcript viewport from the current
-// window size, leaving room for the header, the bordered input, the status
-// bar, and any visible approval/ask boxes.
+// window size, leaving exact room for the header, overlays, bordered input,
+// activity line, and status bar so nothing ever overflows off-screen.
 func (m *Model) syncLayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
@@ -1347,10 +1385,23 @@ func (m *Model) syncLayout() {
 	}
 	m.viewport.SetWidth(vw)
 
-	h := m.height - m.taLines() - 10 // header + rule + activity + input border + status + breathing room
-	if boxes := m.overlayHeight(); boxes > 0 {
-		h -= boxes
+	used := lipgloss.Height(m.renderHeader()) +
+		lipgloss.Height(m.activityLine()) +
+		lipgloss.Height(m.renderFooterBox()) +
+		lipgloss.Height(m.renderStatusBar())
+	if ov := m.activeOverlay(); ov != "" {
+		used += lipgloss.Height(ov)
 	}
+	if len(m.pendingApproval) > 0 {
+		used += lipgloss.Height(m.renderApprovalBox())
+	}
+	if m.pendingAsk != nil {
+		if box := m.renderAskBox(); box != "" {
+			used += lipgloss.Height(box)
+		}
+	}
+
+	h := m.height - used
 	if h < 3 {
 		h = 3
 	}
@@ -1511,31 +1562,10 @@ func (m Model) View() tea.View {
 			body = lipgloss.JoinVertical(lipgloss.Left, body, box)
 		}
 	}
-
-	input := m.textarea.View()
-	if bar := m.renderAttachmentBar(); bar != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, bar, input)
+	if ov := m.activeOverlay(); ov != "" {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, ov)
 	}
-	if pw := m.renderProviderWizard(); pw != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, pw, input)
-	} else if mw := m.renderMCPWizard(); mw != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, mw, input)
-	} else if sw := m.renderSkillsWizard(); sw != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, sw, input)
-	} else if sp := m.renderSessionPicker(); sp != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, sp, input)
-	} else if picker := m.renderModelPicker(); picker != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, picker, input)
-	} else if at := m.renderAtMenu(); at != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, at, input)
-	} else if menu := m.renderSlashMenu(); menu != "" {
-		input = lipgloss.JoinVertical(lipgloss.Left, menu, input)
-	}
-	boxW := m.mainWidth() - 2
-	if boxW < 24 {
-		boxW = 24
-	}
-	footer := m.inputBorderStyle().Width(boxW).Render(input)
+	footer := m.renderFooterBox()
 
 	mainCol := lipgloss.JoinVertical(lipgloss.Left,
 		header,
@@ -1544,12 +1574,19 @@ func (m Model) View() tea.View {
 		footer,
 		m.renderStatusBar(),
 	)
+	if mw := m.mainWidth(); mw > 0 && m.height > 0 {
+		mainCol = lipgloss.NewStyle().MaxWidth(mw).MaxHeight(m.height).Render(mainCol)
+	}
 	content := mainCol
 	if m.sidebarVisible() {
-		if mw := m.mainWidth(); mw > 0 {
-			mainCol = lipgloss.NewStyle().MaxWidth(mw).Render(mainCol)
+		sb := m.renderSidebar()
+		if m.height > 0 {
+			sb = lipgloss.NewStyle().MaxHeight(m.height).Render(sb)
 		}
-		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, " ", m.renderSidebar())
+		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, " ", sb)
+	}
+	if m.width > 0 && m.height > 0 {
+		content = lipgloss.NewStyle().MaxWidth(m.width).MaxHeight(m.height).Render(content)
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
