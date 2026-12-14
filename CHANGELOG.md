@@ -3,6 +3,23 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.9.8 — 2026-12-14
+
+### Performance
+- **Lazy / Deferred MCP Tool Loading (`tools/registry.go`, `agent/agent.go`)**:
+  - Added `DefinitionsWithDeferredMCP` and `MCPServerSummary` so initial requests send only core tools plus a compact server summary instead of loading all connected MCP schemas upfront (~71k → ~10k initial tokens).
+  - Added `load_mcp_tools` core tool and `/mcp:<server>` auto-activation, emitting only canonical `mcp__<server>__<tool>` definitions without duplicate unprefixed aliases.
+- **Slim System Prompt & Context Layers (`agent/agent.go`, `agent/definitions.go`, `skills/skills.go`)**:
+  - Condensed `buildSystemPrompt`, `buildOrchestrationContext`, `buildProjectContext`, `CatalogMarkdown`, and lowered initial `memoryMgr.FormatPromptBudget` from `4000` to `1500`.
+
+### Added
+- **Per-Turn TPS (`tok/s`) Telemetry (`agent/agent.go`, `cmd/rakit/tui/tui.go`, `cmd/rakit/tui/transcript.go`)**:
+  - Measures active LLM token streaming duration across text, reasoning, and tool-call deltas (excluding TTFT, tool execution, and approval waits) and displays `tok/s` in both the transcript turn footer and the composer activity line.
+
+### Changed & Fixed
+- **Calm Desaturated TUI Palette & Typography (`cmd/rakit/tui/theme.go`, `cmd/rakit/tui/transcript.go`)**:
+  - Updated canvas (`#13161f`), sidebar (`#10131b`), and input surface (`#1b1f2c`) to a low-glare dark theme with soft off-white (`#e2e8f0`) markdown prose, `#f8fafc` bold text, and muted sand/periwinkle accents.
+
 ## v0.8.1 — 2026-12-07
 
 ### Fixed
