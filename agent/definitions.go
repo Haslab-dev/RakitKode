@@ -196,33 +196,22 @@ func (m *Manager) buildOrchestrationContext(sess *Session) string {
 	if phase := inferSessionPhase(sess); phase != "" {
 		sb.WriteString(fmt.Sprintf("phase: %s\n", phase))
 	}
-	sb.WriteString(fmt.Sprintf("Multi-agent orchestration is ACTIVE (max_concurrent=%d, max_depth=%d, auto_route=%v, parallel_exploration=%v).\n",
-		cfg.MaxConcurrent, cfg.MaxDepth, cfg.AutoRoute, cfg.ParallelExploration))
-	sb.WriteString("Operate like Claude Code / Codex lead coordination:\n")
-	sb.WriteString("- Answer simple questions or trivial 1-file edits directly without delegation overhead.\n")
-	sb.WriteString("- NEVER spawn a subagent when the user already names <= 3 specific files or symbols, or for simple comparisons/explanations. Call `read`/`read_multiple`/`search` directly in parallel in 1 turn.\n")
-	sb.WriteString("- For broad exploration (> 5 unknown files), complex multi-file engineering, or independent parallel subtasks: spawn specialized sub-agent personas via `task` (blocking) or `invoke_subagent` (background/parallel).\n")
-	sb.WriteString("- Pass explicit file paths, scope, and constraints in `context` or `custom_instructions` so sub-agents succeed in one shot.\n")
-	sb.WriteString("- Never spawn duplicate sub-agents for an already running identical subtask.\n")
+	sb.WriteString(fmt.Sprintf("Orchestration active (max_concurrent=%d, max_depth=%d). Handle <=3-file edits or simple questions directly. Delegate broad exploration or parallel subtasks via `task` / `invoke_subagent` with explicit scope; never spawn duplicate sub-agents.\n",
+		cfg.MaxConcurrent, cfg.MaxDepth))
 	sb.WriteString("</orchestration_protocol>\n\n<available_subagents>\n")
 	for _, d := range defs {
 		if d.Role == RoleOrchestrator || d.ID == "orchestrator" {
 			continue
 		}
-		access := "read-write"
+		access := "rw"
 		if d.ReadOnly {
-			access = "read-only"
+			access = "ro"
 		}
-		bashMode := "no-bash"
-		if d.AllowBash {
-			bashMode = "bash"
+		desc := strings.TrimSpace(d.Description)
+		if runes := []rune(desc); len(runes) > 85 {
+			desc = string(runes[:82]) + "..."
 		}
-		modelNote := ""
-		if d.Model != "" {
-			modelNote = ", model=" + d.Model
-		}
-		sb.WriteString(fmt.Sprintf("- %s (%s, role=%s, %s, %s%s): %s\n",
-			d.ID, d.Name, d.Role, access, bashMode, modelNote, d.Description))
+		sb.WriteString(fmt.Sprintf("- %s (%s, %s, %s): %s\n", d.ID, d.Name, d.Role, access, desc))
 	}
 	sb.WriteString("</available_subagents>")
 	return sb.String()

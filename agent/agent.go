@@ -2265,7 +2265,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	}
 	memCtx := ""
 	if m.memoryMgr != nil {
-		memCtx = m.memoryMgr.FormatPromptBudget(4000)
+		memCtx = m.memoryMgr.FormatPromptBudget(1500)
 	}
 	// Phase tracking line: rides in volatile tail so phase transitions never bust prefix cache.
 	phaseCtx := buildSessionPhaseContext(currentSess, m.isToolAvailableForSession(currentSess, "update_tasks"))
@@ -6985,14 +6985,7 @@ func buildProjectContext(folder string) string {
 	// Agent sandbox: a scratch area outside the user's project, provisioned
 	// lazily so even old sessions get one.
 	if sbRoot, err := sandbox.Ensure(folder); err == nil && folder != "" {
-		sb.WriteString("\n## Sandbox workspace\n")
-		sb.WriteString("Scratch area (file writes here never need approval): ")
-		sb.WriteString(sbRoot)
-		sb.WriteString("\n- tmp/ — throwaway scratch; entries are pruned after 7 days\n")
-		sb.WriteString("- thinking/ — notes and working through problems\n")
-		sb.WriteString("- coding/ — temp code experiments\n")
-		sb.WriteString("- logs/ — logs you want to persist\n")
-		sb.WriteString("Use absolute paths under the sandbox for scratch work; keep it out of the workspace so only real deliverables land there.\n")
+		sb.WriteString(fmt.Sprintf("Scratch sandbox (no approval needed): %s (tmp/, coding/, thinking/, logs/)\n", sbRoot))
 	}
 
 	// Read AGENTS.md (or .agents/AGENTS.md) conventions if present.
