@@ -75,4 +75,10 @@ func TestLazyMCPActivationAndSlimPrompt(t *testing.T) {
 	if len(p) > 3500 {
 		t.Fatalf("expected slim system prompt <= 3500 chars, got %d", len(p))
 	}
+
+	// Verify load_mcp_tools passes isToolAllowedForSession even with persona tool category filters.
+	orchSess := &Session{ID: "orch-test", RoleFilter: RoleOrchestrator, Tools: []string{"filesystem", "terminal"}}
+	if !mgr.isToolAllowedForSession(orchSess, "load_mcp_tools") {
+		t.Fatal("expected load_mcp_tools to be allowed for sessions with persona tool filters")
+	}
 }

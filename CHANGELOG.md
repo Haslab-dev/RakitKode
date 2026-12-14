@@ -3,6 +3,12 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.9.10 — 2026-12-14
+
+### Fixed
+- **Allow `load_mcp_tools` Across All Personas (`agent/agent.go`)**:
+  - Added `load_mcp_tools` to the universal coordination tools whitelist in `isToolAllowedForSession`, preventing persona tool-category filters (`orchestrator`, `coding`, `planning`, etc.) from stripping `load_mcp_tools` out of `toolDefs`.
+
 ## v0.9.9 — 2026-12-14
 
 ### Added
