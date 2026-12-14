@@ -245,6 +245,7 @@ type block struct {
 	// (invalidated on resize).
 	rendered      string
 	renderedWidth int
+	renderedAt    time.Time
 }
 
 // appendBlock adds an immutable line to the transcript.
@@ -609,16 +610,22 @@ func (m *Model) renderBlock(i int) string {
 	case blockReasoning:
 		return m.renderReasoningBlock(i)
 	case blockText:
-		// While this block is the live stream, show raw text with a cursor
-		// — no manual wrapping: the viewport soft-wraps it, and re-wrapping
-		// a growing block per delta is what made streaming crawl.
+		w := m.markdownWidth()
 		if m.streamOpen && i == m.cur.text {
-			return b.content + "▋"
+			if strings.TrimSpace(b.content) != "" && (b.rendered == "" || b.renderedWidth != w || time.Since(b.renderedAt) >= 100*time.Millisecond) {
+				b.rendered = renderMarkdown(b.content, w)
+				b.renderedWidth = w
+				b.renderedAt = time.Now()
+			}
+			if b.rendered != "" {
+				return b.rendered + " ▋"
+			}
+			return m.plainWrap(b.content) + "▋"
 		}
 		if b.rendered != "" {
 			return b.rendered
 		}
-		if w := m.markdownWidth(); b.renderedWidth != w && strings.TrimSpace(b.content) != "" {
+		if b.renderedWidth != w && strings.TrimSpace(b.content) != "" {
 			b.rendered = renderMarkdown(b.content, w)
 			b.renderedWidth = w
 			return b.rendered

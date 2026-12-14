@@ -41,3 +41,15 @@ func TestRenderBlockWrapsPlainUserBlocks(t *testing.T) {
 		t.Fatalf("expected rendered cache at width %d, got width=%d", w, m.transcript[0].renderedWidth)
 	}
 }
+
+func TestRenderBlockStreamsMarkdownLive(t *testing.T) {
+	m := &Model{width: 100, cur: streamBlocks{reasoning: -1, text: -1}}
+	m.streamText("**Hello** `world`")
+	out := m.renderBlock(m.cur.text)
+	if strings.Contains(out, "**Hello**") || strings.Contains(out, "`world`") {
+		t.Fatalf("expected live stream block to render markdown instead of raw syntax, got %q", out)
+	}
+	if !strings.Contains(out, "▋") {
+		t.Fatalf("expected streaming cursor in rendered output, got %q", out)
+	}
+}
