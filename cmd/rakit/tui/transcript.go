@@ -499,6 +499,13 @@ func (m *Model) hasViewportAnimation() bool {
 	return false
 }
 
+func formatTurnDuration(d time.Duration) string {
+	if d >= time.Second {
+		return d.Round(100 * time.Millisecond).String()
+	}
+	return d.Round(time.Millisecond).String()
+}
+
 // activityLine is the single activity indicator shown just above the input,
 // CommandCode-style. Keeping it out of the header avoids duplicate "thinking"
 // labels.
@@ -511,11 +518,9 @@ func (m Model) activityLine() string {
 	if !m.busy {
 		stats := ""
 		if m.lastTurnDuration > 0 {
-			d := m.lastTurnDuration
-			if d >= time.Second {
-				stats = " · ✓ " + d.Round(100*time.Millisecond).String()
-			} else {
-				stats = " · ✓ " + d.Round(time.Millisecond).String()
+			stats = " · ✓ " + formatTurnDuration(m.lastTurnDuration)
+			if m.lastTurnTPS > 0 {
+				stats += fmt.Sprintf(" · %.1f tok/s", m.lastTurnTPS)
 			}
 			stats += fmt.Sprintf(" · %d tools", m.lastTurnTools)
 		}

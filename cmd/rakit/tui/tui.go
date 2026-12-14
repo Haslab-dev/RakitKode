@@ -146,11 +146,13 @@ type Model struct {
 	tick int
 
 	// turnStart clocks the running turn for the elapsed activity line.
-	turnStart        time.Time
-	turnToolCount    int
-	lastTurnDuration time.Duration
-	lastTurnTools    int
-	lastTurnAt       time.Time
+	turnStart          time.Time
+	turnStartTokensOut int
+	turnToolCount      int
+	lastTurnDuration   time.Duration
+	lastTurnTPS        float64
+	lastTurnTools      int
+	lastTurnAt         time.Time
 
 	// Companion pet state (toggled/switched via /pet).
 	petSpecies string
@@ -172,7 +174,11 @@ type Model struct {
 
 	// stuckBottom tracks whether the transcript should follow new output:
 	// true until the user scrolls up, restored by scrolling back down.
-	stuckBottom   bool
+	stuckBottom         bool
+	wheelAccum          int        // coalesced wheel lines not yet applied
+	wheelScheduled      bool       // a wheelFlushMsg is in flight
+	vcache              *viewCache // last rendered frame, reused mid-scroll
+	lastViewportContent string
 	sidebarHidden bool
 	quitRequested bool
 }
@@ -197,8 +203,16 @@ func New(e *engine.Engine, sessionID string) Model {
 	ta.MinHeight = 1
 	ta.MaxHeight = 5
 	styles := textarea.DefaultStyles(true)
-	styles.Focused.Prompt = userStyle
-	styles.Blurred.Prompt = userStyle
+	styles.Focused.Prompt = userStyle.Foreground(colorUserRail)
+	styles.Blurred.Prompt = userStyle.Foreground(colorUserRail)
+	for _, st := range []*textarea.StyleState{&styles.Focused, &styles.Blurred} {
+		st.Base = st.Base.Background(colorSurface)
+		st.Text = st.Text.Background(colorSurface).Foreground(colorText)
+		st.CursorLine = st.CursorLine.Background(colorSurface).Foreground(colorText)
+		st.Placeholder = st.Placeholder.Background(colorSurface).Foreground(colorMuted)
+		st.EndOfBuffer = st.EndOfBuffer.Background(colorSurface)
+		st.Prompt = st.Prompt.Background(colorSurface)
+	}
 	styles.Cursor.Color = colorFocus
 	styles.Cursor.Shape = tea.CursorBlock
 	styles.Cursor.Blink = true
@@ -219,6 +233,7 @@ func New(e *engine.Engine, sessionID string) Model {
 		textarea:    ta,
 		spinner:     sp,
 		viewport:    viewport.New(),
+		vcache:      &viewCache{},
 		status:      "ready",
 		cur:         streamBlocks{reasoning: -1, text: -1},
 		toolLines:       map[string]int{},
@@ -228,7 +243,7 @@ func New(e *engine.Engine, sessionID string) Model {
 	}
 	// Soft-wrap long transcript lines; the default (horizontal scroll)
 	// shifts every row sideways once one line overflows.
-	m.viewport.SoftWrap = true
+	m.viewport.SoftWrap = false
 	if e != nil {
 		m.mgr = e.Manager()
 		m.loadHistory()
@@ -288,6 +303,13 @@ func (m Model) Init() tea.Cmd {
 	)
 }
 
+type viewCache struct{ content string }
+
+// wheelFlushMsg applies the wheel deltas accumulated since the last frame.
+type wheelFlushMsg struct{}
+
+const wheelLinesPerTick = 3
+
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -313,8 +335,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		m.tick++
-		if m.busy {
-			// Keep running tool blocks and the rotating verb animated.
+		if m.busy && m.hasViewportAnimation() {
+			// Only rebuild the transcript when something inside it actually
+			// animates (a running tool dot or a live reasoning block). The
+			// header spinner is re-rendered by View() regardless, so a full
+			// transcript re-render per tick was pure frame-drop.
 			m.refreshViewport()
 		}
 		// Exactly one tick chain: spinner.Update already returns the next
@@ -323,12 +348,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.MouseWheelMsg:
-		// The viewport gets mouse input directly; keys never flow into it
-		// (its default keymap binds plain letters like f/b/d/j/k to
-		// scrolling, which would scroll the transcript while typing).
-		m.handleWheel(msg)
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
+		// Trackpads emit dozens of wheel events per second. Rendering a full
+		// frame for each queued them up, so scrolling lagged far behind the
+		// finger. Accumulate the delta and apply it once per frame instead.
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			m.wheelAccum -= wheelLinesPerTick
+			m.stuckBottom = false
+		case tea.MouseWheelDown:
+			m.wheelAccum += wheelLinesPerTick
+		default:
+			return m, nil
+		}
+		if m.wheelScheduled {
+			return m, nil
+		}
+		m.wheelScheduled = true
+		return m, tea.Tick(16*time.Millisecond, func(time.Time) tea.Msg { return wheelFlushMsg{} })
+
+	case wheelFlushMsg:
+		m.wheelScheduled = false
+		if d := m.wheelAccum; d < 0 {
+			m.viewport.ScrollUp(-d)
+		} else if d > 0 {
+			m.viewport.ScrollDown(d)
+		}
+		m.wheelAccum = 0
 		if m.viewport.AtBottom() {
 			m.stuckBottom = true
 		}
@@ -338,7 +383,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selEndY = 0
 			}
 		}
-		return m, cmd
+		return m, nil
 
 	case tea.MouseClickMsg:
 		m.handleMouseClick(msg)
@@ -487,10 +532,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		valueAfter = cleaned
 	}
 	if valueAfter != valueBefore {
-		if !m.stuckBottom {
-			m.viewport.GotoBottom()
-			m.stuckBottom = true
-		}
+		// Typing must never change the scroll position. Snapping the
+		// transcript back to the bottom here meant that reading scrollback
+		// while editing yanked the view away on the next keystroke.
 		inModelCommand := valueAfter == "/model" || strings.HasPrefix(valueAfter, "/model ")
 		inSkillMention := strings.HasPrefix(valueAfter, "/skill:") || strings.HasPrefix(valueAfter, "/skill ")
 		switch {
@@ -540,7 +584,9 @@ func (m *Model) handleWheel(msg tea.MouseWheelMsg) {
 	case tea.MouseWheelUp:
 		m.stuckBottom = false
 	case tea.MouseWheelDown:
-		m.stuckBottom = true
+		if m.viewport.AtBottom() {
+			m.stuckBottom = true
+		}
 	}
 }
 
@@ -1040,6 +1086,7 @@ func (m *Model) submit() tea.Cmd {
 	m.busy = true
 	m.cancelRequested = false
 	m.turnStart = time.Now()
+	m.turnStartTokensOut = m.tokensOut
 	m.turnToolCount = 0
 	m.status = statusWorking
 	if m.mgr == nil {
@@ -1270,23 +1317,46 @@ func (m *Model) handleBusEvent(ev events.Event) {
 		m.busy = true
 		if m.turnStart.IsZero() {
 			m.turnStart = time.Now()
+			m.turnStartTokensOut = m.tokensOut
 			m.turnToolCount = 0
 		}
 		m.status = statusWorking
 	case events.AgentTurnEnd:
 		m.closeStream()
 		m.busy = false
-		if !m.turnStart.IsZero() {
+		m.pullSession()
+		hadActiveTurn := !m.turnStart.IsZero()
+		if hadActiveTurn {
 			m.lastTurnDuration = time.Since(m.turnStart)
 			m.lastTurnTools = m.turnToolCount
 			m.lastTurnAt = time.Now()
+			outDelta := m.tokensOut - m.turnStartTokensOut
+			if outDelta > 0 && m.lastTurnDuration > 0 {
+				m.lastTurnTPS = float64(outDelta) / m.lastTurnDuration.Seconds()
+			} else {
+				m.lastTurnTPS = 0
+			}
 		}
 		m.turnStart = time.Time{}
+		errMsg, _ := ev.Data["error"].(string)
+		if hadActiveTurn && errMsg == "" && m.lastTurnDuration > 0 {
+			mode := "build"
+			if m.eng != nil {
+				mode = m.eng.PermissionModeFor(m.sessionID)
+			}
+			modeTitle := strings.ToUpper(mode[:1]) + mode[1:]
+			durStr := formatTurnDuration(m.lastTurnDuration)
+			tpsStr := ""
+			if m.lastTurnTPS > 0 {
+				tpsStr = fmt.Sprintf(" · %.1f tok/s", m.lastTurnTPS)
+			}
+			m.appendBlock(mcpStyle.Render(modeTitle) + statusStyle.Render(" · "+m.modelLabel()+" · "+durStr+tpsStr))
+		}
 		if len(m.transcript) > 0 && m.transcript[len(m.transcript)-1].content != "" {
 			m.appendBlock("")
 		}
 		m.cancelRequested = false
-		if errMsg, _ := ev.Data["error"].(string); errMsg != "" {
+		if errMsg != "" {
 			if strings.Contains(strings.ToLower(errMsg), "cancel") {
 				m.appendBlock(statusStyle.Render("  ⏹ stopped by user"))
 			} else {
@@ -1294,7 +1364,6 @@ func (m *Model) handleBusEvent(ev events.Event) {
 			}
 		}
 		m.status = "ready"
-		m.pullSession()
 		m.textarea.Focus()
 	case events.AgentAsk, agentUpdatedEvent:
 		m.pullSession()
@@ -1448,13 +1517,12 @@ func (m Model) renderFooterBox() string {
 		metaParts = append(metaParts, lipgloss.NewStyle().Foreground(colorWarn).Render(eff))
 	}
 	metaLine := strings.Join(metaParts, statusStyle.Render(" · "))
-	inner := lipgloss.JoinVertical(lipgloss.Left, input, metaLine)
-
-	boxW := m.mainWidth() - 2
+	boxW := m.mainWidth() - 3
 	if boxW < 24 {
 		boxW = 24
 	}
-	return m.inputBorderStyle().Width(boxW).Render(inner)
+	inner := fillBackground(lipgloss.JoinVertical(lipgloss.Left, input, "", metaLine), colorSurface, boxW-5)
+	return m.inputBorderStyle().MarginLeft(1).MarginBackground(colorCanvas).Width(boxW).Render(inner)
 }
 
 // syncLayout sizes the input and the transcript viewport from the current
@@ -1465,7 +1533,7 @@ func (m *Model) syncLayout() {
 		return
 	}
 	mw := m.mainWidth()
-	taW := mw - 6
+	taW := mw - 9
 	if taW < 20 {
 		taW = 20
 	}
@@ -1475,12 +1543,14 @@ func (m *Model) syncLayout() {
 		vw = 24
 	}
 	m.viewport.SetWidth(vw)
-	m.viewport.MouseWheelDelta = 1
+	m.viewport.MouseWheelDelta = 2
+	m.viewport.SetHorizontalStep(0)
 
 	used := lipgloss.Height(m.renderHeader()) +
 		lipgloss.Height(m.activityLine()) +
 		lipgloss.Height(m.renderFooterBox()) +
-		lipgloss.Height(m.renderStatusBar())
+		lipgloss.Height(m.renderStatusBar()) +
+		2 // breathing rows above the activity line and status bar
 	if ov := m.activeOverlay(); ov != "" {
 		used += lipgloss.Height(ov)
 	}
@@ -1493,9 +1563,14 @@ func (m *Model) syncLayout() {
 		}
 	}
 
+	// The transcript takes exactly what chrome leaves over. A floor here (it
+	// used to be 3) can make the assembled frame taller than the terminal,
+	// and an overflowing frame is what smears rows and leaves ghost text in
+	// the alt-screen renderer, so the floor is 1 and overflow is impossible
+	// by construction.
 	h := m.height - used
-	if h < 3 {
-		h = 3
+	if h < 1 {
+		h = 1
 	}
 	m.viewport.SetHeight(h)
 	m.refreshViewport()
@@ -1565,7 +1640,7 @@ func (m Model) inputBorderStyle() lipgloss.Style {
 	base := lipgloss.NewStyle().
 		Border(lipgloss.ThickBorder(), false, false, false, true).
 		Background(colorSurface).
-		Padding(0, 1)
+		Padding(1, 2)
 	switch {
 	case m.cancelRequested:
 		return base.BorderForeground(colorDanger)
@@ -1574,7 +1649,7 @@ func (m Model) inputBorderStyle() lipgloss.Style {
 		c := pulseColors[(m.tick/3)%len(pulseColors)]
 		return base.BorderForeground(lipgloss.Color(c))
 	default:
-		return base.BorderForeground(colorAccent)
+		return base.BorderForeground(colorUserRail)
 	}
 }
 
@@ -1592,42 +1667,35 @@ func (m Model) renderModePill(mode string) string {
 	}
 }
 
-// renderHeader builds a minimalist OpenCode-style top bar.
+// renderHeader builds an OpenCode-style full-width dark title strip.
 func (m Model) renderHeader() string {
-	mw := m.mainWidth()
-	if mw <= 0 {
-		mw = m.width
+	w := m.width
+	if w <= 0 {
+		w = m.mainWidth()
 	}
-	brand := lipgloss.NewStyle().Bold(true).Foreground(colorText).Render("rakitkode")
-	ws := lipgloss.NewStyle().Foreground(colorMuted).Render(m.workspaceLabel())
-	left := brand + "  " + ws
+	bg := lipgloss.NewStyle().Background(colorHeaderBg)
+	brand := bg.Bold(true).Foreground(colorText).Render("■ rakitkode")
+	ws := bg.Foreground(colorMuted).Render(m.workspaceLabel())
+	left := " " + brand + bg.Render("  ") + ws
 
 	var rightParts []string
 	if s := m.statusLabel(); s != "" {
-		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(colorSuccess).Render("● "+s))
+		rightParts = append(rightParts, bg.Foreground(colorSuccess).Render("● "+s))
 	}
-	if m.zaiQuota.Available && mw >= 96 {
+	if m.zaiQuota.Available && w >= 96 {
 		lvl := m.zaiQuota.Level
 		if lvl == "" {
 			lvl = "zai"
 		}
-		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(colorMuted).Render(fmt.Sprintf("%s 5h:%.0f%% wk:%.0f%%", lvl, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)))
+		rightParts = append(rightParts, bg.Foreground(colorMuted).Render(fmt.Sprintf("%s 5h:%.0f%% wk:%.0f%%", lvl, m.zaiQuota.FiveHourPct, m.zaiQuota.WeeklyPct)))
 	}
-	right := strings.Join(rightParts, lipgloss.NewStyle().Foreground(colorMuted).Render(" · "))
+	right := strings.Join(rightParts, bg.Foreground(colorMuted).Render(" · "))
 
-	gap := mw - 1 - lipgloss.Width(left) - lipgloss.Width(right)
-	var bar string
-	if gap >= 2 && right != "" {
+	bar := left
+	if gap := w - 1 - lipgloss.Width(left) - lipgloss.Width(right); gap >= 2 && right != "" {
 		bar = left + strings.Repeat(" ", gap) + right
-	} else {
-		bar = left
 	}
-	ruleW := mw - 1
-	if ruleW < 10 {
-		ruleW = 10
-	}
-	rule := sidebarRuleStyle.Render(strings.Repeat("─", ruleW))
-	return bar + "\n" + rule
+	return fillBackground("\n"+bar+"\n", colorHeaderBg, w)
 }
 
 // View implements tea.Model. The app renders in the terminal's alternate
@@ -1636,6 +1704,15 @@ func (m Model) View() tea.View {
 	if !m.ready {
 		v := tea.NewView("Loading…")
 		v.AltScreen = true
+		return v
+	}
+
+	// Mid-scroll frames between flushes are identical: reuse the last one.
+	if m.wheelScheduled && m.vcache != nil && m.vcache.content != "" {
+		v := tea.NewView(m.vcache.content)
+		v.AltScreen = true
+		v.MouseMode = tea.MouseModeCellMotion
+		v.WindowTitle = "rakit"
 		return v
 	}
 
@@ -1656,25 +1733,33 @@ func (m Model) View() tea.View {
 	footer := m.renderFooterBox()
 
 	mainCol := lipgloss.JoinVertical(lipgloss.Left,
-		header,
 		body,
+		"",
 		m.activityLine(),
 		footer,
+		"",
 		m.renderStatusBar(),
 	)
-	if mw := m.mainWidth(); mw > 0 && m.height > 0 {
-		mainCol = lipgloss.NewStyle().MaxWidth(mw).MaxHeight(m.height).Render(mainCol)
+	bodyH := m.height - lipgloss.Height(header)
+	if mw := m.mainWidth(); mw > 0 && bodyH > 0 {
+		mainCol = lipgloss.NewStyle().Width(mw).Height(bodyH).MaxHeight(bodyH).Render(mainCol)
+		mainCol = fillBackground(mainCol, colorCanvas, mw)
 	}
 	content := mainCol
 	if m.sidebarVisible() {
 		sb := m.renderSidebar()
-		if m.height > 0 {
-			sb = lipgloss.NewStyle().MaxHeight(m.height).Render(sb)
+		if bodyH > 0 {
+			sb = lipgloss.NewStyle().MaxHeight(bodyH).Render(sb)
 		}
-		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, " ", sb)
+		sb = fillBackground(sb, colorHeaderBar, m.width-m.mainWidth())
+		content = lipgloss.JoinHorizontal(lipgloss.Top, mainCol, sb)
 	}
+	content = lipgloss.JoinVertical(lipgloss.Left, header, content)
 	if m.width > 0 && m.height > 0 {
 		content = lipgloss.NewStyle().MaxWidth(m.width).MaxHeight(m.height).Render(content)
+	}
+	if m.vcache != nil {
+		m.vcache.content = content
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
