@@ -3,6 +3,12 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.9.9 — 2026-12-14
+
+### Added
+- **Live Streaming Markdown Rendering (`cmd/rakit/tui/transcript.go`)**:
+  - Renders streamed assistant responses as formatted markdown in real time (100ms throttled `renderMarkdown` cache) so writing and final output look identical without layout jumps or per-token CPU overhead.
+
 ## v0.9.8 — 2026-12-14
 
 ### Performance
