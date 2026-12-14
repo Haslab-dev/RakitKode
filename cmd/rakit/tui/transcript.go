@@ -31,7 +31,7 @@ var (
 			Foreground(lipgloss.Color("212"))
 
 	statusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#838ba7"))
+			Foreground(colorMuted)
 
 	userStyle = lipgloss.NewStyle().
 			Foreground(colorAccent).
@@ -45,17 +45,17 @@ var (
 			Padding(1, 2)
 
 	reasoningStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#838ba7")).
+			Foreground(colorMuted).
 			Italic(true)
 
 	toolStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#e5c890"))
+			Foreground(colorAccent)
 
 	toolErrStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#e78284"))
+			Foreground(colorDanger)
 
 	mcpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ca9ee6"))
+			Foreground(lipgloss.Color("#a89bd8"))
 
 	errorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#e78284")).
@@ -374,30 +374,28 @@ func mdRenderer(width int) (*glamour.TermRenderer, error) {
 	if mdCachedRenderer == nil || mdWidth != width {
 		style := styles.DarkStyleConfig
 		zero := uint(0)
-		white := "#ffffff"
 		style.Document.Margin = &zero
 		style.Document.BlockPrefix = ""
 		style.Document.BlockSuffix = ""
-		style.Document.Color = &white
-		style.Document.Color = strPtr("#ffffff")
+		style.Document.Color = strPtr("#e2e8f0")
 
-		style.H1.Color = strPtr("#ef9f76")
+		style.H1.Color = strPtr("#d8b48a")
 		style.H1.Bold = boolPtr(true)
-		style.H2.Color = strPtr("#ef9f76")
+		style.H2.Color = strPtr("#d8b48a")
 		style.H2.Bold = boolPtr(true)
-		style.H3.Color = strPtr("#f4b8e4")
+		style.H3.Color = strPtr("#9bb8f5")
 		style.H3.Bold = boolPtr(true)
-		style.H4.Color = strPtr("#ca9ee6")
+		style.H4.Color = strPtr("#9bb8f5")
 		style.H4.Bold = boolPtr(true)
-		style.Strong.Color = strPtr("#f4b8e4")
+		style.Strong.Color = strPtr("#f8fafc")
 		style.Strong.Bold = boolPtr(true)
-		style.Emph.Color = strPtr("#e5c890")
+		style.Emph.Color = strPtr("#cbd5e1")
 		style.Emph.Italic = boolPtr(true)
-		style.Code.Color = strPtr("#81c8be")
-		style.Code.BackgroundColor = strPtr("#3e4153")
-		style.Link.Color = strPtr("#8caaee")
-		style.LinkText.Color = strPtr("#8caaee")
-		style.BlockQuote.Color = strPtr("#a5adce")
+		style.Code.Color = strPtr("#a5c3f7")
+		style.Code.BackgroundColor = strPtr("#1c202d")
+		style.Link.Color = strPtr("#8faee8")
+		style.LinkText.Color = strPtr("#8faee8")
+		style.BlockQuote.Color = strPtr("#94a3b8")
 
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(style),
