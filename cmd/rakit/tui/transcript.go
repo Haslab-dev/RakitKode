@@ -268,6 +268,7 @@ func (m *Model) streamText(delta string) {
 	if !m.streamOpen {
 		m.cur = streamBlocks{reasoning: -1, text: -1}
 		m.streamOpen = true
+		m.streamFirstToken = time.Now()
 	}
 	if m.cur.text < 0 {
 		m.cur.text = m.ensureBlock(blockText)
@@ -284,6 +285,7 @@ func (m *Model) streamThinking(delta string) {
 	if !m.streamOpen {
 		m.cur = streamBlocks{reasoning: -1, text: -1}
 		m.streamOpen = true
+		m.streamFirstToken = time.Now()
 	}
 	if m.cur.reasoning < 0 {
 		m.cur.reasoning = m.ensureBlock(blockReasoning)
@@ -298,6 +300,10 @@ func (m *Model) streamThinking(delta string) {
 func (m *Model) closeStream() {
 	if !m.streamOpen {
 		return
+	}
+	if !m.streamFirstToken.IsZero() {
+		m.turnGenDuration += time.Since(m.streamFirstToken)
+		m.streamFirstToken = time.Time{}
 	}
 	if m.cur.reasoning >= 0 && m.cur.reasoning < len(m.transcript) {
 		b := &m.transcript[m.cur.reasoning]

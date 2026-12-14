@@ -148,6 +148,8 @@ type Model struct {
 	// turnStart clocks the running turn for the elapsed activity line.
 	turnStart          time.Time
 	turnStartTokensOut int
+	turnGenDuration    time.Duration
+	streamFirstToken   time.Time
 	turnToolCount      int
 	lastTurnDuration   time.Duration
 	lastTurnTPS        float64
@@ -1087,6 +1089,8 @@ func (m *Model) submit() tea.Cmd {
 	m.cancelRequested = false
 	m.turnStart = time.Now()
 	m.turnStartTokensOut = m.tokensOut
+	m.turnGenDuration = 0
+	m.streamFirstToken = time.Time{}
 	m.turnToolCount = 0
 	m.status = statusWorking
 	if m.mgr == nil {
@@ -1318,6 +1322,8 @@ func (m *Model) handleBusEvent(ev events.Event) {
 		if m.turnStart.IsZero() {
 			m.turnStart = time.Now()
 			m.turnStartTokensOut = m.tokensOut
+			m.turnGenDuration = 0
+			m.streamFirstToken = time.Time{}
 			m.turnToolCount = 0
 		}
 		m.status = statusWorking
@@ -1331,13 +1337,19 @@ func (m *Model) handleBusEvent(ev events.Event) {
 			m.lastTurnTools = m.turnToolCount
 			m.lastTurnAt = time.Now()
 			outDelta := m.tokensOut - m.turnStartTokensOut
-			if outDelta > 0 && m.lastTurnDuration > 0 {
-				m.lastTurnTPS = float64(outDelta) / m.lastTurnDuration.Seconds()
+			genDur := m.turnGenDuration
+			if genDur < 10*time.Millisecond {
+				genDur = m.lastTurnDuration
+			}
+			if outDelta > 0 && genDur > 0 {
+				m.lastTurnTPS = float64(outDelta) / genDur.Seconds()
 			} else {
 				m.lastTurnTPS = 0
 			}
 		}
 		m.turnStart = time.Time{}
+		m.turnGenDuration = 0
+		m.streamFirstToken = time.Time{}
 		errMsg, _ := ev.Data["error"].(string)
 		if hadActiveTurn && errMsg == "" && m.lastTurnDuration > 0 {
 			mode := "build"

@@ -10,14 +10,15 @@ import (
 
 func TestTurnTPSCalculationAndRender(t *testing.T) {
 	m := resize(newTestModel(t), 120, 30)
-	m.turnStart = time.Now().Add(-2 * time.Second)
+	m.turnStart = time.Now().Add(-5 * time.Second) // includes TTFT/approval wait
+	m.turnGenDuration = 500 * time.Millisecond     // actual streaming generation duration
 	m.turnStartTokensOut = 100
-	m.tokensOut = 300 // +200 tokens over ~2s => ~100.0 tok/s
+	m.tokensOut = 200 // +100 tokens in 0.5s => ~200.0 tok/s
 
 	m.handleBusEvent(busEv(events.AgentTurnEnd, map[string]any{}).ev)
 
-	if m.lastTurnTPS <= 0 {
-		t.Fatalf("expected positive lastTurnTPS, got %v", m.lastTurnTPS)
+	if m.lastTurnTPS < 150 || m.lastTurnTPS > 250 {
+		t.Fatalf("expected TPS based on generation time (~200 tok/s), got %v", m.lastTurnTPS)
 	}
 	act := stripAnsi(m.activityLine())
 	if !strings.Contains(act, "tok/s") {
