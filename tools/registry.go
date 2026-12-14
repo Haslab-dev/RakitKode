@@ -279,6 +279,45 @@ func (r *Registry) UnregisterMCPTools(serverName string) {
 }
 
 func (r *Registry) Definitions() []llm.ToolDefinition {
+	return r.definitions(true, nil)
+}
+
+// DefinitionsWithDeferredMCP returns all core (non-MCP) tool definitions plus
+// MCP tool definitions only for servers present in activeMCPServers. Within
+// active MCP servers, only the canonical mcp__<server>__<tool> definition is
+// emitted (avoiding duplicate unprefixed aliases in the LLM payload).
+func (r *Registry) DefinitionsWithDeferredMCP(activeMCPServers map[string]bool) []llm.ToolDefinition {
+	return r.definitions(false, activeMCPServers)
+}
+
+// MCPServerSummary returns a sorted map of connected MCP server names to their
+// unique tool names (deduplicated across aliases).
+func (r *Registry) MCPServerSummary() map[string][]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	byServer := make(map[string]map[string]bool)
+	for _, spec := range r.tools {
+		if !spec.IsMCP || spec.ServerName == "" || !strings.HasPrefix(spec.Name, "mcp__") {
+			continue
+		}
+		if byServer[spec.ServerName] == nil {
+			byServer[spec.ServerName] = make(map[string]bool)
+		}
+		byServer[spec.ServerName][spec.Name] = true
+	}
+	out := make(map[string][]string, len(byServer))
+	for srv, set := range byServer {
+		names := make([]string, 0, len(set))
+		for n := range set {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		out[srv] = names
+	}
+	return out
+}
+
+func (r *Registry) definitions(includeAllMCP bool, activeMCPServers map[string]bool) []llm.ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	type orderedSpec struct {
@@ -290,6 +329,11 @@ func (r *Registry) Definitions() []llm.ToolDefinition {
 		// OpenAI/DeepSeek function tool name schemas reject '/' characters.
 		if strings.Contains(spec.Name, "/") {
 			continue
+		}
+		if spec.IsMCP && !includeAllMCP {
+			if !activeMCPServers[spec.ServerName] || !strings.HasPrefix(spec.Name, "mcp__") {
+				continue
+			}
 		}
 		if seen[spec.Name] {
 			continue

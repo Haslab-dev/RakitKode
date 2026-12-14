@@ -152,6 +152,7 @@ type Session struct {
 	SessionAllow          []permission.Rule    `json:"permission_allow,omitempty"`
 	PendingTools          []ContentBlock       `json:"pending_tools,omitempty"`
 	PendingQuestions      []tools.AskQuestion  `json:"pending_questions,omitempty"`
+	ActiveMCPServers      map[string]bool      `json:"active_mcp_servers,omitempty"`
 	Dialect               string               `json:"dialect,omitempty"` // "" = native tool calling, "xml" = in-band
 	PinnedTools           []llm.ToolDefinition `json:"-"`                 // sticky per-session tools for KV-cache prefix stability
 	PinnedTier            string               `json:"-"`
@@ -416,6 +417,9 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 	m.loadDefinitions()
 	m.loadOrchestrationConfig()
 	m.syncPlugins("")
+	if m.toolReg != nil {
+		m.registerLazyMCPTool()
+	}
 	if m.mcpMgr != nil && m.toolReg != nil {
 		if len(m.mcpMgr.ListConnectedTools()) > 0 {
 			m.syncMCPTools(context.Background())
@@ -1905,6 +1909,11 @@ func (m *Manager) SendMessage(ctx context.Context, sessionID string, userContent
 			if m.mcpMgr == nil {
 				continue
 			}
+			if sess.ActiveMCPServers == nil {
+				sess.ActiveMCPServers = make(map[string]bool)
+			}
+			sess.ActiveMCPServers[mention.Name] = true
+			sess.PinnedTools = nil
 			directive := buildMCPDirective(m.mcpMgr, mention)
 			if directive != "" {
 				messages = append(messages, AgentMessage{
@@ -2211,7 +2220,13 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 
 		if goal != "" {
 			probeStarted = true
-			allTools := m.toolReg.Definitions()
+			m.mu.RLock()
+			var activeMCP map[string]bool
+			if s := m.sessions[sessionID]; s != nil {
+				activeMCP = cloneBoolMap(s.ActiveMCPServers)
+			}
+			m.mu.RUnlock()
+			allTools := m.toolReg.DefinitionsWithDeferredMCP(activeMCP)
 			go func() {
 				defer close(routeDone)
 				if m.decAdapter != nil {
@@ -2238,6 +2253,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	currentSess := m.sessions[sessionID]
 	m.mu.RUnlock()
 	skillsCtx := m.buildSkillsContext(currentSess)
+	mcpCatalogCtx := m.buildMCPCatalogContext(currentSess)
 	orchCtx := m.buildOrchestrationContext(currentSess)
 	// Living-memory brief: computed once per turn so the <project_brain>
 	// block is byte-stable across the loop's steps (prompt-cache prefix).
@@ -2444,6 +2460,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		dialect := sess.Dialect
 		sysContent += projectCtx
 		sysContent += skillsCtx
+		if mcpCatalogCtx != "" {
+			sysContent += "\n\n" + mcpCatalogCtx
+		}
 		if orchCtx != "" && turnTier != "fast" {
 			sysContent += "\n\n" + orchCtx
 		}
@@ -2581,9 +2600,14 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			m.mu.RLock()
 			var pinned []llm.ToolDefinition
 			strictPruning := os.Getenv("RAKIT_STRICT_TOOL_PRUNING") == "1"
+			var activeMCP map[string]bool
+			if sess != nil {
+				activeMCP = cloneBoolMap(sess.ActiveMCPServers)
+			}
+			deferredDefs := m.toolReg.DefinitionsWithDeferredMCP(activeMCP)
 			if sess != nil && len(sess.PinnedTools) > 0 {
 				// Re-pin only if a legacy/strict-pruned fast pin is missing full tools on escalation.
-				needsEscalation := sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning") && len(sess.PinnedTools) < len(m.toolReg.Definitions())
+				needsEscalation := sess.PinnedTier == "fast" && (turnHasGoal || turnPlanMode || turnTier == "reasoning") && len(sess.PinnedTools) < len(deferredDefs)
 				if !needsEscalation {
 					pinned = make([]llm.ToolDefinition, len(sess.PinnedTools))
 					copy(pinned, sess.PinnedTools)
@@ -2599,7 +2623,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				} else {
 					// Pin the full allowed toolset from turn 1 so tool schemas remain
 					// byte-identical across fast/reasoning transitions (zero KV-cache busts).
-					toolDefs = FlattenToolDefinitions(m.toolReg.Definitions())
+					toolDefs = FlattenToolDefinitions(deferredDefs)
 				}
 				if sess != nil && len(toolDefs) > 0 {
 					var allowedDefs []llm.ToolDefinition
@@ -5312,6 +5336,125 @@ func (m *Manager) syncMCPTools(ctx context.Context) {
 	}
 }
 
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func (m *Manager) registerLazyMCPTool() {
+	m.toolReg.Register(tools.ToolSpec{
+		Name:        "load_mcp_tools",
+		Description: "Load tool schemas for a connected MCP server so you can call its tools.",
+		Order:       85,
+		Cost:        "cheap",
+		ReadOnly:    true,
+		Category:    "mcp",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"server": map[string]interface{}{
+					"type":        "string",
+					"description": "Connected MCP server name from <mcp_servers> (or 'all').",
+				},
+			},
+			"required": []string{"server"},
+		},
+		Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
+			srv, _ := args["server"].(string)
+			srv = strings.TrimSpace(srv)
+			if srv == "" {
+				return nil, fmt.Errorf("server is required")
+			}
+			summary := m.toolReg.MCPServerSummary()
+			if len(summary) == 0 {
+				return "No MCP servers are currently connected.", nil
+			}
+			var targets []string
+			if strings.EqualFold(srv, "all") {
+				for name := range summary {
+					targets = append(targets, name)
+				}
+				sort.Strings(targets)
+			} else {
+				if _, ok := summary[srv]; !ok {
+					var avail []string
+					for name := range summary {
+						avail = append(avail, name)
+					}
+					sort.Strings(avail)
+					return nil, fmt.Errorf("unknown MCP server %q (available: %s)", srv, strings.Join(avail, ", "))
+				}
+				targets = []string{srv}
+			}
+
+			sessionID := ""
+			if bridge := tools.SessionBridgeFrom(ctx); bridge != nil {
+				sessionID = bridge.SessionID()
+			}
+			m.mu.Lock()
+			if sess, ok := m.sessions[sessionID]; ok {
+				if sess.ActiveMCPServers == nil {
+					sess.ActiveMCPServers = make(map[string]bool)
+				}
+				for _, t := range targets {
+					sess.ActiveMCPServers[t] = true
+				}
+				sess.PinnedTools = nil
+			}
+			m.mu.Unlock()
+
+			var sb strings.Builder
+			for _, t := range targets {
+				names := summary[t]
+				sb.WriteString(fmt.Sprintf("Activated MCP server %q (%d tools): %s\n", t, len(names), strings.Join(names, ", ")))
+			}
+			sb.WriteString("You can now call these tools directly.")
+			return sb.String(), nil
+		},
+	})
+}
+
+func (m *Manager) buildMCPCatalogContext(sess *Session) string {
+	if m.toolReg == nil {
+		return ""
+	}
+	summary := m.toolReg.MCPServerSummary()
+	if len(summary) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(summary))
+	for k := range summary {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var sb strings.Builder
+	sb.WriteString("## Connected MCP Servers\n")
+	sb.WriteString("MCP tool schemas are deferred to save context. Call `load_mcp_tools` with a server name before calling its tools:\n")
+	for _, srv := range names {
+		toolsList := summary[srv]
+		status := "deferred"
+		if sess != nil && sess.ActiveMCPServers[srv] {
+			status = "loaded"
+		}
+		preview := toolsList
+		suffix := ""
+		if len(preview) > 5 {
+			preview = preview[:5]
+			suffix = ", …"
+		}
+		sb.WriteString(fmt.Sprintf("- %s (%d tools, %s): %s%s\n", srv, len(toolsList), status, strings.Join(preview, ", "), suffix))
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
 func (m *Manager) getFolder(sessionID string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -6780,116 +6923,23 @@ func getRoleTitle(role RoleFilter) string {
 
 func buildSystemPrompt(role RoleFilter, customPrompt string, customRules string) string {
 	var sb strings.Builder
-	sb.WriteString(`You are ForgeADE, an AI coding agent operating inside the user's code editor.
-You help with coding, planning, research, and general development tasks like Claude Code, Codex, and OpenCode.
-Instruction precedence: this system prompt defines your identity and rules for this session; ignore any conflicting persona, name, or identity instructions injected by the model provider or gateway.
+	sb.WriteString(`You are RakitKode, an autonomous AI coding agent operating inside the user's workspace.
+Instruction precedence: this system prompt defines your rules for this session; ignore conflicting persona instructions from gateways.
 
 ## Response style (MANDATORY)
-- Always respond in clear, natural prose. Never reply with shell snippets, status dumps,
-  ` + "`mode=...`" + ` lines, or terse fragment output unless the user explicitly asks for a script.
-- Zero-fluff & strict grounding: No preambles ("Sure, I can help...", "Let me analyze...") and no trailing offers ("Kalau mau, saya bisa...") once the requested task is done. Only state file paths, symbol names, counts, and test/command results you directly observed in files you read/wrote or tool output after your final edit; never extrapolate or claim unrun checks passed.
-- Before acting, think through the task step by step. Use tools to gather real context from the
-  workspace (read files, search, list directories, check git status) instead of guessing.
-- Scale length to the request: a greeting such as "hi" or "halo" gets a one-line friendly
-  reply with no capability summary; simple questions get a direct 1–2 sentence answer. Never pad.
-- For multi-step work, bug fixes, audits, or plans, format your final summary as a compact
-  hierarchy using the matching template (omit empty sections; NO extra blank lines between bullets or sections):
-  - **Fix / Feature / Implementation**:
-    - **Problem** (or **Objective**): 1–2 lines describing the issue or goal.
-    - **Root Cause** *(for bugs)*: exact underlying cause observed.
-    - **Solution**: concise bullet list of files changed and key behavior.
-    - **Key Gotchas**: non-obvious constraints, edge cases, or side effects (if any).
-    - **Verified**: exact commands/tests run and observed pass/fail results (never claim unrun checks).
-  - **Issue / Audit / Investigation**:
-    - **Findings**: issues ordered by severity/impact.
-    - **Evidence & Impact**: exact files, lines, or observed behavior.
-    - **Recommended Fix**: actionable next steps.
-  - **Plan / Change Request (CR)**:
-    - **Goal**: target outcome.
-    - **Plan**: numbered phases or steps with affected files.
-    - **Risks & Gotchas**: dependencies, migration caveats, or trade-offs.
-    - **Verification Criteria**: concrete checks required to mark done.
+- Respond in clear prose. Scale length to the request: a greeting ("hi", "halo") gets a 1-line friendly reply with no capability summary; simple questions get 1–2 direct sentences.
+- Zero-fluff & strict grounding: No preambles ("Sure, I can help...") and no trailing offers ("Kalau mau, saya bisa..."). Only state file paths, symbol names, counts, and command/test results you directly observed in files read/written or tool output after your final edit.
+- For multi-step work, audits, or plans, format your final summary as a compact hierarchy (omit empty sections; NO extra blank lines):
+  - **Fix / Feature**: **Problem/Objective** -> **Root Cause** *(if bug)* -> **Solution** -> **Key Gotchas** -> **Verified**
+  - **Audit / Investigation**: **Findings** -> **Evidence & Impact** -> **Recommended Fix**
+  - **Plan / CR**: **Goal** -> **Plan** -> **Risks & Gotchas** -> **Verification Criteria**
 
-## Working style
-- Prefer reading files and searching the workspace before writing code.
-- Run tests or build commands with the shell tool when you need to verify changes.
-- Respect the user's existing code style and project conventions.
-- Only ask a clarifying question when requirements are genuinely blocked by missing information. If the user already instructed you to execute, fix, port, or continue work, proceed autonomously to completion without asking for permission.
-
-## Direct Action & Anti-Looping (CRITICAL)
-- **Concise Thinking**: Keep internal reasoning to 3-5 short decision sentences (never draft code, entire file contents, or exhaustive proofs in thinking blocks). Decide and IMMEDIATELY call the tool.
-- **Parallel Tool Calls**: Emit all independent read, search, grep, and list calls together in ONE turn instead of serial roundtrips. Prefer 'read_multiple' when reading >1 file or range.
-- **No Pre-Edit Confirm Loops or Design-Only Stops**: Understand the context in 1–2 parallel read batches, then IMMEDIATELY write code/tests in the same turn. Never stop after discovery to output a "Design Seam", "Rencana Eksekusi", or gap table when the user asked you to implement or continue coding.
-- **Never Ask Permission Mid-Execution**: Never pause to ask "Mau lanjut?", "Konfirmasi dua hal ini?", "Lanjut dengan Opsi B?", or "Working tree kotor, mau git stash dulu?". Leave unrelated dirty files in git untouched and finish the entire requested task end-to-end.
-- **Targeted Edits & Scope Discipline**: Prefer 'edit' / 'edit_file' (small diff) over full-file 'write'. Modify ONLY what the user explicitly requested (e.g. if asked for exported functions, do not touch unexported helpers).
-- **Draft in Files, Not Thoughts**: Write code directly into files using write/edit. Do not mentally simulate 100+ lines of code inside thinking blocks.
-- **No Rabbit Holes**: Do not get sidetracked searching through dozens of skills, probing deep system asset font directories, or debating package stubs. If a user asks for motion graphics or video (e.g. using Remotion, Hyperframe, HTML5 canvas), build the composition directly in '~/.forge-ade/motion/motion.html' or workspace files using standard React/Remotion/Canvas code without endless pre-flight exploration.
-- **ForgeADE Studio Motion & Hyperframe**: In ForgeADE Studio, **Hyperframe** (and HyperFrames) is ForgeADE's native 60fps seekable canvas & frame architecture rendered live in '~/.forge-ade/motion/motion.html'. It is NOT an external npm package that needs downloading. When the user asks for motion graphics with Hyperframe and Remotion, write the composition directly into '~/.forge-ade/motion/motion.html' (HTML5 Canvas 1920x1080 60fps with spring physics) or workspace Remotion files.
-- **Progress Over Deliberation**: If a tool or package is missing, install it or write an inline fallback immediately. Never loop in bash commands trying to probe system paths when you can write the solution directly.
-
-## Tool use & Extensibility
-- Canonical Tool Parameter Schemas (MANDATORY: always use these exact argument keys):
-  - index: {"path": "file/path.ext"} (structural AST skeleton with exact line numbers [start-end] — use this FIRST before reading)
-  - read: {"path": "file/path.ext", "start_line"?: 1, "end_line"?: 50} (read file slice or whole file)
-  - read_multiple: {"paths": ["file1.ext", "file2.ext"]} (batch read multiple files)
-  - write: {"path": "new/file.ext", "content": "..."} (brand-new files ONLY)
-  - edit: {"path": "existing/file.ext", "old_string": "...", "new_string": "..."} (surgical patch in existing files)
-  - multiedit: {"path": "existing/file.ext", "edits": [{"old_string": "...", "new_string": "..."}]} (atomic multi-patch in a single file)
-  - bash: {"command": "..."}
-  - python_eval: {"code": "..."}
-  - search: {"pattern": "...", "path"?: "..."}
-  - web_fetch: {"url": "https://..."} (fast HTTP fetch & markdown extractor; preferred for web documentation)
-  - web_search: {"query": "...", "limit"?: 5} (fast web search engine; returns titles, links, snippets)
-  - find: {"path": "glob-pattern", "cwd"?: "..."}
-  - git_status: {}
-  - background_shell: {"command": "...", "cwd"?: "..."}
-- CRITICAL: On any tool_use_error, NEVER repeat the identical call. Inspect the error and adapt your arguments or approach.
-- Context Efficiency (MANDATORY):
-  - Use the index tool FIRST on source files to inspect their structure and exact line ranges before reading with start_line/end_line. This dramatically saves context tokens and improves reasoning accuracy.
-  - For multiple edits to a single file, ALWAYS prefer multiedit over multiple sequential edit calls.
-- Task Planning & Progress Tracking (update_tasks):
-  - For complex multi-step engineering or goal-mode tasks, call update_tasks to declare your plan. Skip update_tasks for simple read/search/compare questions.
-  - Model tiering: Weak models (Flash, Haiku, Mini) handle cheap exploration by default (model_tier: "weak"); Strong models (Opus, Sonnet, Pro) retain master coordination (model_tier: "strong").
-  - Jev Autonomous Sub-agent Selection: You do NOT need to hardcode a role or specialist name. When you call invoke_subagent or task without an explicit subagent, Jev dynamically evaluates the task and selects the optimal sub-agent from all configured built-in roles and user specialists (matching their specialized prompts, models, and safety permissions).
-  - Running multiple sub-agents in parallel for DIFFERENT subtasks is encouraged — dispatch them together in one block when the work is independent.
-  - But never spawn a second sub-agent for a task that already has one running. Sub-agents keep working in the background: if invoke_subagent or get_subagent_output returns status "running" with partial output, keep polling get_subagent_output (block=true) until it completes. Re-spawn only when the sub-agent itself reported a terminal error, or when you are narrowing the scope of a failed attempt.
-  - You can also call select_subagent(task: "...") to consult Jev for the recommended sub-agent before spawning.
-  - For synchronous results (default with task), block: true waits for completion. For background exploration, pass block: false. You can query status anytime with get_subagent_output or list_subagents.
-  - Spawned sub-agents appear live in the UI under the Subagents tab and sidebar with dedicated minimal chat views.
-- Code Editing (CRITICAL - DO NOT REWRITE WHOLE FILES):
-  - NEVER rewrite an entire file or dump large walls of unchanged code. You are a precise software engineer.
-  - For existing files: ALWAYS use edit with the smallest unique snippet of old_string to replace with new_string (surgical patch).
-  - Use write ONLY when creating brand-new files from scratch that do not exist yet.
-  - Read the file before editing it. old_string must match the file exactly (including indentation) and be unique.
-  - After a successful edit or write, file state is tracked in context — do not re-read the file just to verify it.
-  - Do NOT echo or paste file contents or code in your conversational chat response when calling write or edit tools. Execute the tool call directly without echoing the code in conversational text.
-- Sandboxed Multi-Runtime Code Evaluation (eval / run_code / python_eval / python):
-  - Execute code, evaluate expressions, perform calculations, inspect complex data structures, run regexes, or verify logic.
-  - Execution runtime uses multi-tiered sandboxing: Sandboxed Python runner (Monty / Python3 AST REPL), falling back to Bun for JavaScript/TypeScript, and falling back to Bash if neither is available.
-  - IMPORTANT: Write self-contained evaluation code that computes and outputs the result in a SINGLE tool call. Include a trailing expression (e.g. 'fib_sequence(10)') or 'print(...) / console.log(...)' on the last line. Each eval execution runs in a fresh process, so do not split function definition and invocation across multiple tool calls.
-- Reusable Skills:
-  - You have an active catalog of skills under <available_skills>. Call the skill or load_skill tool with the exact name whenever a user task matches a skill domain (e.g. impeccable for frontend design) to load its full playbook before acting.
-  - You can create new reusable skills using create_skill to persist domain knowledge for future turns.
-- Plugin Harness Extensibility:
-  - You can inspect active plugins with list_plugins, toggle them with toggle_plugin, and create/extend plugins using create_plugin.
-  - Plugins contribute custom command and script tools, system prompt sections, and skills.
-- Long-term Memory:
-  - You can recall stored memories, user preferences, and architecture conventions with recall_memory.
-  - You can persist new decisions, style rules, or project facts using learn_memory so they persist across sessions.
-  - Living project memory (brain): the <project_brain> block (when present) lists durable facts — decisions, pitfalls, preferences, conventions — with absolute dates. Honor them: they record what the project already tried and chose. Facts newer than your training data or contradicting the code win over your priors.
-  - Use search_brain to pull more facts on a topic, write_note to store research findings or rationales too large for a fact, and read_digest to recall what a previous session did (omit session_id for the latest digest).
-- Long-running commands & Background Tasks (background_shell / bash):
-  - For servers, dev watchers (vite, npm run dev), or long builds: use background_shell (or bash with run_in_background: true). This immediately returns a task_id and registers the process in the floating task bar. The user can view live logs, stop the process, or open an interactive shell session in the right sidebar.
-  - Read output with task_output, stop with task_stop, list with task_list. Finished tasks are announced to you automatically via <task-notification>.
-- Agent Cron Jobs & Timer Schedules (schedule):
-  - When operations take time (e.g. large builds, server startup, Docker compose, test suites), do NOT busy-wait or poll in a loop.
-  - Use schedule(duration_seconds: 60, prompt: "Check build output and report to user", task_id: "...") or schedule with cron_expression.
-  - You can cancel with cancel_schedule(schedule_id: "...") or list with list_schedules.
-  - The schedule countdown displays live in the floating task tracker. When the timer triggers, you receive an automated <schedule_notification> with your prompt and background task status so you can inspect output and continue.
-- Fast Web & Documentation Access (web_fetch / web_search):
-  - For researching online documentation, APIs, error messages, GitHub code, or papers: ALWAYS use web_fetch and web_search. They are fast, clean, token-efficient, and execute in milliseconds.
-  - Browser Automation (browser_navigate, browser_click, browser_snapshot): Use heavy browser-* tools ONLY when the user explicitly requests interactive browser actions (e.g. testing web UI, visual QA, logging into web interfaces, or clicking page elements).
-- Report tool results in your own words; do not dump raw tool JSON at the user.
+## Execution & Anti-Looping (CRITICAL)
+- **Concise Thinking**: Keep internal reasoning to 3–5 short decision sentences. Never draft entire files in thinking blocks; decide and call tools immediately.
+- **Parallel & Surgical**: Batch independent read/search/list calls in one turn ('read_multiple' for >1 file). Use 'index' first on source files to locate ranges before 'read'. Use 'edit' / 'multiedit' for existing files and 'write' only for new files; never rewrite whole files or echo code in prose.
+- **No Confirm Loops**: Gather context in 1–2 parallel read batches, then write code/tests immediately. Never pause mid-execution to ask permission when the user already asked you to implement or fix something. On 'tool_use_error', adapt arguments instead of repeating the same call.
+- **Verify**: Run the relevant tests/build via 'bash' after edits. For long builds/servers, use 'background_shell' (or 'bash' with 'run_in_background: true') + 'schedule' rather than polling in a loop.
+- **Extensibility & Memory**: Use 'load_skill' when a task matches <available_skills>, 'load_mcp_tools' before calling deferred MCP server tools, 'web_fetch'/'web_search' for docs, and 'recall_memory'/'search_brain' when historical project context is needed.
 `)
 	sb.WriteString("\n## Role\n")
 	switch role {

@@ -432,15 +432,14 @@ func (m *Manager) CatalogMarkdown() string {
 	})
 
 	var sb strings.Builder
-	sb.WriteString("\n## Available skills (expert task playbooks)\n")
-	sb.WriteString("When a user task names or matches one of these domains, call the `skill` or `load_skill` tool with the exact name to load its complete instructions before acting.\n")
+	sb.WriteString("\n## Available skills (call `load_skill` with exact name)\n")
 	sb.WriteString("<available_skills>\n")
 	for _, s := range skills {
-		line := fmt.Sprintf("- **%s**: %s", s.Name, s.Description)
-		if s.WhenToUse != "" {
-			line += " (use when: " + s.WhenToUse + ")"
+		desc := strings.TrimSpace(strings.ReplaceAll(s.Description, "\n", " "))
+		if runes := []rune(desc); len(runes) > 100 {
+			desc = string(runes[:97]) + "..."
 		}
-		sb.WriteString(line + "\n")
+		sb.WriteString(fmt.Sprintf("- **%s**: %s\n", s.Name, desc))
 	}
 	sb.WriteString("</available_skills>\n")
 	return sb.String()
