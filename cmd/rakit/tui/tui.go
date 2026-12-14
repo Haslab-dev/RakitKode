@@ -1091,6 +1091,7 @@ func (m *Model) submit() tea.Cmd {
 	m.turnStartTokensOut = m.tokensOut
 	m.turnGenDuration = 0
 	m.streamFirstToken = time.Time{}
+	m.lastTurnTPS = 0
 	m.turnToolCount = 0
 	m.status = statusWorking
 	if m.mgr == nil {
@@ -1324,6 +1325,7 @@ func (m *Model) handleBusEvent(ev events.Event) {
 			m.turnStartTokensOut = m.tokensOut
 			m.turnGenDuration = 0
 			m.streamFirstToken = time.Time{}
+			m.lastTurnTPS = 0
 			m.turnToolCount = 0
 		}
 		m.status = statusWorking
@@ -1336,15 +1338,17 @@ func (m *Model) handleBusEvent(ev events.Event) {
 			m.lastTurnDuration = time.Since(m.turnStart)
 			m.lastTurnTools = m.turnToolCount
 			m.lastTurnAt = time.Now()
-			outDelta := m.tokensOut - m.turnStartTokensOut
-			genDur := m.turnGenDuration
-			if genDur < 10*time.Millisecond {
-				genDur = m.lastTurnDuration
-			}
-			if outDelta > 0 && genDur > 0 {
-				m.lastTurnTPS = float64(outDelta) / genDur.Seconds()
-			} else {
-				m.lastTurnTPS = 0
+			if m.lastTurnTPS <= 0 {
+				outDelta := m.tokensOut - m.turnStartTokensOut
+				genDur := m.turnGenDuration
+				if genDur < 10*time.Millisecond {
+					genDur = m.lastTurnDuration
+				}
+				if outDelta > 0 && genDur > 0 {
+					m.lastTurnTPS = float64(outDelta) / genDur.Seconds()
+				} else {
+					m.lastTurnTPS = 0
+				}
 			}
 		}
 		m.turnStart = time.Time{}
@@ -1410,6 +1414,9 @@ func (m *Model) pullSession() {
 	m.tokensIn = sess.TokenUsage.PromptTokens
 	m.tokensOut = sess.TokenUsage.CompletionTokens
 	m.tokensCached = sess.TokenUsage.CachedTokens
+	if sess.LastTurnTPS > 0 {
+		m.lastTurnTPS = sess.LastTurnTPS
+	}
 	m.tokensMiss = m.tokensIn - m.tokensCached
 	if m.tokensMiss < 0 {
 		m.tokensMiss = 0

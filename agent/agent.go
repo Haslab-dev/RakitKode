@@ -166,6 +166,7 @@ type Session struct {
 	CacheHitRate float64 `json:"cacheHitRate,omitempty"`
 	// EstimatedCost is the cumulative estimated cost in USD for the session.
 	EstimatedCost float64   `json:"estimated_cost,omitempty"`
+	LastTurnTPS   float64   `json:"last_turn_tps,omitempty"`
 	SystemPrompt  string    `json:"system_prompt,omitempty"`
 	CustomPrompt  string    `json:"custom_prompt,omitempty"`
 	CustomRules   string    `json:"custom_rules,omitempty"`
@@ -2339,6 +2340,8 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	pendingVerificationNudge := false
 	readsSinceEdit := 0
 	hasEditedInTurn := false
+	var turnGenDur time.Duration
+	var turnOutTokens int
 	streamTimeoutRetries := 0
 	contextOverflowRetries := 0
 	const maxContextOverflowRetries = 5
@@ -2792,12 +2795,17 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			cfg := m.llmClient.GetConfig()
 			telTurn.setRouting(turnTier, turnModel, llm.EffectiveWireEffort(cfg.ProviderID, cfg.BaseURL, turnModel, m.llmClient.ActiveReasoningEffort()))
 		}
+		stepCallStart := time.Now()
+		var stepFirstToken time.Time
 		resp, err := m.llmClient.ChatWithModelStreamDetailed(llmCtx, turnModel, messages, toolDefs,
 			func(deltaContent string, deltaReasoning string) {
 				// Observability: the first non-empty delta of the turn stamps TTFT.
 				// The accumulator ignores later stamps, so per-step re-entry in a
 				// multi-step tool loop still measures true time-to-first-token.
 				if deltaContent != "" || deltaReasoning != "" {
+					if stepFirstToken.IsZero() {
+						stepFirstToken = time.Now()
+					}
 					telTurn.markFirstToken()
 				}
 				m.mu.Lock()
@@ -2872,6 +2880,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			func(delta llm.ToolCallDelta) {
 				if isPureDialect {
 					return // pure in-band mode has no native tool-call fragments
+				}
+				if stepFirstToken.IsZero() && (delta.Name != "" || delta.ArgFragment != "" || delta.ID != "") {
+					stepFirstToken = time.Now()
 				}
 				m.mu.Lock()
 				tc, ok := toolCallBuf[delta.Index]
@@ -3103,6 +3114,19 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 		totalCached := sess.TokenUsage.CachedTokens
 		sess.EstimatedCost = llm.EstimateCost(activeModel, sess.TokenUsage.PromptTokens, sess.TokenUsage.CompletionTokens, totalCached)
+		if !stepFirstToken.IsZero() {
+			stepGen := time.Since(stepFirstToken)
+			if stepGen < 10*time.Millisecond {
+				stepGen = time.Since(stepCallStart)
+			}
+			turnGenDur += stepGen
+		} else {
+			turnGenDur += time.Since(stepCallStart)
+		}
+		turnOutTokens += resp.TokenUsage.CompletionTokens
+		if turnOutTokens > 0 && turnGenDur > 0 {
+			sess.LastTurnTPS = float64(turnOutTokens) / turnGenDur.Seconds()
+		}
 		// Sanitize assistant text to ensure no residual in-band markup or unclosed tags leak.
 		cleaned := cleanInbandToolSyntax(assistant.Text())
 		if cleaned != assistant.Text() {
