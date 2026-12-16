@@ -41,7 +41,7 @@ func fitSidebarText(s string, maxChars int) string {
 
 // renderSidebar renders the right-hand session/context panel on wide terminals.
 func (m Model) renderSidebar() string {
-	innerW := sidebarWidth - 4 // border + padding
+	innerW := sidebarWidth + 1 - 4 // padding
 	if innerW < 18 {
 		innerW = 18
 	}
@@ -137,9 +137,9 @@ func (m Model) renderSidebar() string {
 		lines = append(lines, petLines...)
 	}
 
-	targetH := m.height - 2
+	targetH := m.height - lipgloss.Height(m.renderHeader())
 	if targetH < 10 {
 		targetH = 10
 	}
-	return sidebarBoxStyle.Width(sidebarWidth).Height(targetH).Render(strings.Join(lines, "\n"))
+	return sidebarBoxStyle.Width(sidebarWidth + 1).Height(targetH).Render(strings.Join(lines, "\n"))
 }

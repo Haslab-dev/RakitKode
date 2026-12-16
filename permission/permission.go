@@ -135,7 +135,7 @@ func Check(tool string, meta ToolMeta, input map[string]any, s Context) Decision
 	}
 
 	// For compound bash commands (&&, ||, ;, |), decompose into atomic sub-commands
-	// and inspect every command against the permission pipeline (Maki security parity).
+	// and inspect every command against the permission pipeline.
 	if strings.EqualFold(tool, "bash") && input != nil {
 		cmdStr, _ := input["command"].(string)
 		if cmdStr == "" {

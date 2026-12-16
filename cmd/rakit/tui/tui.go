@@ -181,8 +181,8 @@ type Model struct {
 	wheelScheduled      bool       // a wheelFlushMsg is in flight
 	vcache              *viewCache // last rendered frame, reused mid-scroll
 	lastViewportContent string
-	sidebarHidden bool
-	quitRequested bool
+	sidebarHidden       bool
+	quitRequested       bool
 }
 
 // streamBlocks holds the transcript indexes of one assistant message's
@@ -230,14 +230,14 @@ func New(e *engine.Engine, sessionID string) Model {
 	)
 
 	m := Model{
-		eng:         e,
-		sessionID:   sessionID,
-		textarea:    ta,
-		spinner:     sp,
-		viewport:    viewport.New(),
-		vcache:      &viewCache{},
-		status:      "ready",
-		cur:         streamBlocks{reasoning: -1, text: -1},
+		eng:             e,
+		sessionID:       sessionID,
+		textarea:        ta,
+		spinner:         sp,
+		viewport:        viewport.New(),
+		vcache:          &viewCache{},
+		status:          "ready",
+		cur:             streamBlocks{reasoning: -1, text: -1},
 		toolLines:       map[string]int{},
 		blockCursor:     -1,
 		stuckBottom:     true,

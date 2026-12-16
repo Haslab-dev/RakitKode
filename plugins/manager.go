@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Haslab-dev/RakitKode/cordis"
 	"github.com/Haslab-dev/RakitKode/events"
 	"gopkg.in/yaml.v3"
 )
@@ -23,7 +22,6 @@ type Manager struct {
 	mu           sync.RWMutex
 	plugins      map[string]*Plugin
 	globalDir    string
-	cordis       *cordis.Runtime
 	workspaceDir string
 	executor     *Executor
 	bus          *events.Bus
@@ -36,7 +34,6 @@ func NewManager(dataDir string, bus *events.Bus) *Manager {
 	m := &Manager{
 		plugins:   make(map[string]*Plugin),
 		globalDir: globalDir,
-		cordis:    cordis.NewRuntime(),
 		bus:       bus,
 	}
 	m.executor = NewExecutor(m)
@@ -389,72 +386,7 @@ func (m *Manager) Reload() {
 		m.scanDir(filepath.Join(m.workspaceDir, ".dsh", "plugins"), SourceWorkspace)
 	}
 
-	// Mount cordis.yml compositions into the cordis runtime and reflect
-	// per-plugin state back onto the Plugin records.
-	m.mountCordisCompositions()
-
 	m.emitChange()
-}
-
-// mountCordisCompositions loads every discovered cordis.yml through the
-// cordis runtime and copies fiber state onto the Plugin records.
-func (m *Manager) mountCordisCompositions() {
-	for _, p := range m.plugins {
-		if p.Path == "" || filepath.Base(p.Path) != "cordis.yml" {
-			continue
-		}
-		if !p.Enabled {
-			p.CordisState = "UNLOADING"
-			if m.cordis != nil {
-				_ = m.cordis.Unload(p.ID)
-			}
-			p.CordisState = "DISPOSED"
-			continue
-		}
-		cm := cordis.NewComposition(m.cordis, p.Path)
-		// The personal-plugin executor is the harness "tools" provider:
-		// satisfy the standard inject so entries declaring inject: [tools]
-		// mount immediately.
-		if host, ok := m.cordis.EnsureRealm(""); ok {
-			host.Provide("tools", "forge-ade-plugin-executor")
-		}
-		if err := cm.Load(); err != nil {
-			p.CordisState = "FAILED"
-			p.CordisError = err.Error()
-			continue
-		}
-		p.CordisState = "ACTIVE"
-		// Pull per-fiber errors (config/apply failures within the entry set).
-		var errs []string
-		for _, fi := range m.cordis.Fibers() {
-			if fi.Error != "" {
-				errs = append(errs, fmt.Sprintf("%s: %s", fi.ID, fi.Error))
-			}
-			if fi.State == "PENDING" {
-				p.CordisInject = append(p.CordisInject, fi.Inject...)
-			}
-		}
-		if len(errs) > 0 {
-			p.CordisError = strings.Join(errs, "; ")
-		}
-		if len(p.CordisInject) > 0 {
-			p.CordisState = "PENDING"
-		}
-		// Declared tools: copy entry-registered tools onto the plugin's tool
-		// list so the existing declarative executor runs them.
-		for _, fi := range m.cordis.Fibers() {
-			for _, td := range m.cordis.EntryTools(fi.ID) {
-				p.Tools = append(p.Tools, PluginToolDef{
-					Name:           td.Name,
-					Description:    td.Description,
-					Parameters:     td.Parameters,
-					HandlerType:    HandlerCommand,
-					Command:        td.Handler,
-					TimeoutSeconds: td.TimeoutSeconds,
-				})
-			}
-		}
-	}
 }
 
 func (m *Manager) scanDir(dir string, source PluginSource) {

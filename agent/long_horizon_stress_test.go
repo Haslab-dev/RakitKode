@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/Haslab-dev/RakitKode/search"
@@ -221,7 +220,7 @@ func TestStressPinnedTierEscalatesWhenGoalActivatedMidSession(t *testing.T) {
 
 	// The escalation decision must treat an active goal as reasoning-class.
 	pinned := mgr.sessions[sid].PinnedTools
-	if got := ClassifyTaskTierWithDecision("ok", "", decisions.FullDecision{}, true, false); got != "reasoning" {
+	if got := ClassifyTaskTier("ok", "", true, false); got != "reasoning" {
 		t.Fatalf("active goal must classify as reasoning, got %q", got)
 	}
 

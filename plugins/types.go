@@ -77,11 +77,6 @@ type Plugin struct {
 	Skills       []PluginSkillDef `json:"skills,omitempty"`
 	CreatedAt    time.Time        `json:"created_at,omitempty"`
 	UpdatedAt    time.Time        `json:"updated_at,omitempty"`
-
-	// Cordis runtime state (cordis.yml compositions only).
-	CordisState  string   `json:"cordis_state,omitempty"` // ACTIVE|PENDING|FAILED|UNLOADING|DISPOSED
-	CordisError  string   `json:"cordis_error,omitempty"` // apply/config failure detail
-	CordisInject []string `json:"cordis_inject,omitempty"`
 }
 
 // CreatePluginRequest is the payload used by the agent or UI to create a new plugin.

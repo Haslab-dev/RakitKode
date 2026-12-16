@@ -1,10 +1,14 @@
 package llm
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -100,4 +104,60 @@ func ContextWindowFor(model string) int {
 
 	// 4. Modern default for unknown / custom models
 	return 512_000
+}
+
+// ProbeServedContextWindow queries a local OpenAI-compatible server (/models)
+// to discover the actual context length loaded by the server (e.g. llama.cpp
+// n_ctx or vLLM max_model_len) and records it via RegisterModelContextWindow.
+// Returns 0 if unknown.
+func ProbeServedContextWindow(ctx context.Context, baseURL, model string) int {
+	if !IsLocalBaseURL(baseURL) || strings.TrimSpace(model) == "" {
+		return 0
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	endpoint := strings.TrimRight(baseURL, "/") + "/models"
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil || resp == nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			MaxModelLen   int    `json:"max_model_len"`
+			ContextWindow int    `json:"context_window"`
+			Meta          struct {
+				NCtx int `json:"n_ctx"`
+			} `json:"meta"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return 0
+	}
+	for _, entry := range payload.Data {
+		if !strings.EqualFold(entry.ID, model) {
+			continue
+		}
+		served := entry.ContextWindow
+		if served <= 0 {
+			served = entry.MaxModelLen
+		}
+		if served <= 0 {
+			served = entry.Meta.NCtx
+		}
+		if served > 0 {
+			RegisterModelContextWindow(model, served)
+			return served
+		}
+	}
+	return 0
 }

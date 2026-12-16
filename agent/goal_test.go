@@ -363,6 +363,10 @@ func TestDetectGoalIntent(t *testing.T) {
 		{"tolong selesaikan masalah ini sampai selesai", true, 100},
 		{"fix all failing tests until finished", true, 100},
 		{"tolong refactor kode ini meskipun ratusan step", true, 100},
+		{"okay terapkan swagget di kilatjs & kilatpy", true, DefaultMaxGoalContinuations},
+		{"okay let's go terapkan", true, DefaultMaxGoalContinuations},
+		{"terapkan", true, DefaultMaxGoalContinuations},
+		{"ok apply the fix", true, DefaultMaxGoalContinuations},
 	}
 
 	for _, tt := range tests {

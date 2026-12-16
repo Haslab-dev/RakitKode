@@ -165,7 +165,7 @@ func (m Model) renderMiniPet() string {
 	default: // cat
 		switch mood {
 		case petMoodThinking:
-			face = []string{"(=◉_◉=)✦", "(=◔_◔=)✧", "(=◉_◉=)✦", "(=•_•=) "} [f]
+			face = []string{"(=◉_◉=)✦", "(=◔_◔=)✧", "(=◉_◉=)✦", "(=•_•=) "}[f]
 		case petMoodTool:
 			face = []string{"ฅ(^•ﻌ•^)ฅ⚡", "ฅ(^•ﻌ•^)ฅ*", "ฅ(^•ﻌ•^)ฅ⚡", "ฅ(^•ﻌ•^)ฅ~"}[f]
 		case petMoodWriting:
@@ -347,9 +347,9 @@ func (m Model) renderPetCard(innerW int) []string {
 // renderProgressWave renders a compact animated wave bar while working.
 func (m Model) renderProgressWave() string {
 	const width = 6
-	pos := (m.tick / 2) % (width * 2 - 2)
+	pos := (m.tick / 2) % (width*2 - 2)
 	if pos >= width {
-		pos = (width * 2 - 2) - pos
+		pos = (width*2 - 2) - pos
 	}
 	var sb strings.Builder
 	for i := 0; i < width; i++ {

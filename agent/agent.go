@@ -21,7 +21,6 @@ import (
 
 	"github.com/Haslab-dev/RakitKode/brain"
 	"github.com/Haslab-dev/RakitKode/checkpoint"
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/hooks"
 	"github.com/Haslab-dev/RakitKode/llm"
@@ -159,7 +158,9 @@ type Session struct {
 	LastPrefixFingerprint string               `json:"-"`
 	// ContextTokens is the provider-reported prompt size of the last request
 	// (real context window usage; 0 until the first model call of a session).
-	ContextTokens int `json:"contextTokens,omitempty"`
+	ContextTokens int               `json:"contextTokens,omitempty"`
+	Gauge         *llm.ContextGauge `json:"-"`
+	FrameFacts    *LiveFacts        `json:"-"`
 	// CacheHitRate is the session-average prompt-cache hit rate:
 	// (cumulative cached tokens) / (cumulative prompt tokens), combining
 	// Anthropic-style CachedTokens and DeepSeek-style PromptCacheHitTokens.
@@ -189,8 +190,6 @@ type Manager struct {
 	brainMgr        *brain.Brain
 	mcpMgr          *mcp.Manager
 	termMgr         ShellManager
-	jevRouter       *decisions.Router
-	decAdapter      *decisions.FileAdapter
 	routingGoals    map[string]string                  // session id → last routed prompt (feedback)
 	usedToolsTurn   map[string][]string                // session id → tools executed this turn
 	shells          map[string]string                  // agent session id → persistent shell id
@@ -358,14 +357,6 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 		memoryMgr = opts.Memory
 	}
 
-	router := decisions.NewRouter("", dataDir)
-	router.EnableFeedback(dataDir) // routing feedback JSONL for RL-style retraining
-	decPath := ""
-	if dataDir != "" {
-		decPath = filepath.Join(dataDir, "decisions.json")
-	}
-	decAdapter := decisions.NewFileAdapter(decPath, router)
-
 	m := &Manager{
 		sessions:         make(map[string]*Session),
 		definitions:      make(map[string]AgentDefinition),
@@ -379,8 +370,6 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 		brainMgr:         opts.Brain,
 		mcpMgr:           opts.MCP,
 		termMgr:          opts.Shell,
-		jevRouter:        router,
-		decAdapter:       decAdapter,
 		shells:           make(map[string]string),
 		bus:              opts.Bus,
 		cancelFuncs:      make(map[string]context.CancelFunc),
@@ -484,96 +473,84 @@ func NewManager(llmClient *llm.LLMClient, toolReg *tools.Registry, skillMgr *ski
 	})
 }
 
-func (m *Manager) SetJevRouter(r *decisions.Router) {
-	m.mu.Lock()
-	m.jevRouter = r
-	if r != nil && m.decAdapter == nil {
-		m.decAdapter = decisions.NewFileAdapter("", r)
-	}
-	m.mu.Unlock()
+// SubagentDecision describes the selected subagent persona for a task.
+type SubagentDecision struct {
+	SelectedID string
+	Role       string
+	Reason     string
+	Confidence float64
+	Source     string
 }
 
-func (m *Manager) GetJevRouter() *decisions.Router {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.jevRouter
-}
-
-// SetDecisionAdapter configures the unified decisions file adapter.
-func (m *Manager) SetDecisionAdapter(adapter *decisions.FileAdapter) {
-	m.mu.Lock()
-	m.decAdapter = adapter
-	if adapter != nil {
-		m.jevRouter = adapter.Router()
-	}
-	m.mu.Unlock()
-}
-
-// GetDecisionAdapter returns the configured decisions file adapter.
-func (m *Manager) GetDecisionAdapter() *decisions.FileAdapter {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.decAdapter
-}
-
-// DecideSubagentRole evaluates a task prompt using Jev/Local to select the optimal sub-agent role.
-func (m *Manager) DecideSubagentRole(task string) *decisions.RoleDecision {
+// DecideSubagentForTask selects a matching subagent definition for a task using
+// lightweight keyword and description-token matching across registered definitions.
+func (m *Manager) DecideSubagentForTask(task string) (AgentDefinition, *SubagentDecision) {
+	lower := strings.ToLower(task)
 	defs := m.ListAgentDefinitions()
-	var roleIDs []string
-	for _, d := range defs {
-		roleIDs = append(roleIDs, d.ID, string(d.Role))
-	}
-	m.mu.RLock()
-	router := m.jevRouter
-	m.mu.RUnlock()
-	if router == nil {
-		return decisions.HeuristicRoleDecision(task, roleIDs)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	return router.DecideAgentRole(ctx, task, roleIDs)
-}
 
-// DecideSubagentForTask uses Jev/Local to select the ideal subagent definition for a task.
-func (m *Manager) DecideSubagentForTask(task string) (AgentDefinition, *decisions.SubagentDecision) {
-	defs := m.ListAgentDefinitions()
-	var candidates []decisions.SubagentCandidate
+	// 1. Score custom/specialist definitions by overlap with task tokens.
+	bestScore := 0
+	var bestDef AgentDefinition
+	taskWords := strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
 	for _, d := range defs {
-		// Never auto-delegate sub-tasks back to the top-level orchestrator persona.
 		if d.Role == RoleOrchestrator || strings.EqualFold(d.ID, "orchestrator") {
 			continue
 		}
-		candidates = append(candidates, decisions.SubagentCandidate{
-			ID:          d.ID,
-			Name:        d.Name,
-			Role:        string(d.Role),
-			Description: d.Description,
-		})
-	}
-
-	m.mu.RLock()
-	router := m.jevRouter
-	m.mu.RUnlock()
-
-	var dec *decisions.SubagentDecision
-	if router != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-		dec = router.DecideSubagent(ctx, task, candidates)
-	} else {
-		dec = decisions.HeuristicSubagentDecision(task, candidates)
-	}
-
-	if dec != nil {
-		if def, ok := m.FindDefinition(dec.SelectedID); ok {
-			return def, dec
+		haystack := strings.ToLower(d.ID + " " + d.Name + " " + d.Description)
+		score := 0
+		for _, w := range taskWords {
+			if len(w) >= 4 && strings.Contains(haystack, w) {
+				score++
+			}
 		}
-		if def, ok := m.FindDefinition(dec.Role); ok {
-			return def, dec
+		// Prefer specialist (non-builtin) definitions on ties >= 2.
+		if score >= 2 && score > bestScore {
+			bestScore = score
+			bestDef = d
+		}
+	}
+	if bestScore >= 2 {
+		return bestDef, &SubagentDecision{
+			SelectedID: bestDef.ID,
+			Role:       string(bestDef.Role),
+			Reason:     "matched specialist definition keywords",
+			Confidence: 0.85,
+			Source:     "heuristic",
 		}
 	}
 
-	// Fallback to coding definition
+	// 2. Built-in persona keyword routing.
+	role := RoleCoding
+	reason := "default coding persona"
+	switch {
+	case strings.Contains(lower, "implement") || strings.Contains(lower, "fix ") || strings.Contains(lower, "build ") || strings.Contains(lower, "refactor"):
+		role = RoleCoding
+		reason = "coding/implementation keywords matched"
+	case strings.Contains(lower, "plan") || strings.Contains(lower, "architect") || strings.Contains(lower, "design"):
+		role = RolePlanning
+		reason = "planning/design keywords matched"
+	case strings.Contains(lower, "investigate") || strings.Contains(lower, "codebase") || strings.Contains(lower, "research") || strings.Contains(lower, "explore") || strings.Contains(lower, "search"):
+		role = RoleResearch
+		reason = "research/exploration keywords matched"
+	case strings.Contains(lower, "review") || strings.Contains(lower, "audit"):
+		role = RoleReviewer
+		reason = "review/audit keywords matched"
+	case strings.Contains(lower, "qa ") || strings.Contains(lower, "verify") || strings.Contains(lower, "reproduce"):
+		role = RoleTesting
+		reason = "testing/verification keywords matched"
+	}
+	dec := &SubagentDecision{
+		SelectedID: string(role),
+		Role:       string(role),
+		Reason:     reason,
+		Confidence: 0.8,
+		Source:     "heuristic",
+	}
+	if def, ok := m.FindDefinition(string(role)); ok {
+		return def, dec
+	}
 	if def, ok := m.FindDefinition("coding"); ok {
 		return def, dec
 	}
@@ -809,201 +786,6 @@ func (m *Manager) releaseSubagentSlot() {
 	}
 	m.semNotify = make(chan struct{})
 	m.semMu.Unlock()
-}
-
-func (m *Manager) loadSessions() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// restored collects ids of sessions revived from disk so SessionStart
-	// hooks can fire for them after the load completes.
-	var restored []string
-
-	loadSessionFile := func(filePath string) {
-		data, rerr := os.ReadFile(filePath)
-		if rerr != nil {
-			return
-		}
-		var s Session
-		if json.Unmarshal(data, &s) != nil || s.ID == "" {
-			return
-		}
-		stateChanged := s.State != StateIdle
-		s.State = StateIdle
-		// Sessions persisted before CreatedAt existed default to their
-		// last update time so ordering stays stable across reloads.
-		if s.CreatedAt.IsZero() {
-			s.CreatedAt = s.UpdatedAt
-		}
-		// Rebuild the system prompt so sessions created before the
-		// prompt overhaul pick up style guidance and custom content.
-		if !strings.Contains(s.SystemPrompt, "Response style") {
-			s.SystemPrompt = buildSystemPrompt(s.RoleFilter, s.CustomPrompt, s.CustomRules)
-		}
-		// A journal means the previous process died mid-turn. Restore the
-		// interrupted state; tools are never re-executed automatically.
-		if m.applyJournal(&s) {
-			stateChanged = true
-		}
-		m.sessions[s.ID] = &s
-		if stateChanged {
-			m.saveSessionLocked(s.ID)
-		}
-		restored = append(restored, s.ID)
-	}
-
-	// Current layout: one file per session under sessions/ or sessions/[project-name]/
-	// (lazy-loadable, crash-safe, never rewrites unrelated sessions).
-	dir := filepath.Join(filepath.Dir(m.storePath), "sessions")
-	entries, err := os.ReadDir(dir)
-	if err == nil && len(entries) > 0 {
-		for _, e := range entries {
-			if e.IsDir() {
-				subEntries, serr := os.ReadDir(filepath.Join(dir, e.Name()))
-				if serr == nil {
-					for _, se := range subEntries {
-						if !se.IsDir() && strings.HasSuffix(se.Name(), ".json") && se.Name() != "info.json" {
-							loadSessionFile(filepath.Join(dir, e.Name(), se.Name()))
-						}
-					}
-				}
-				continue
-			}
-			if !strings.HasSuffix(e.Name(), ".json") || e.Name() == "info.json" {
-				continue
-			}
-			loadSessionFile(filepath.Join(dir, e.Name()))
-		}
-		_ = os.Remove(m.storePath) // legacy single-file store, if any
-		m.fireSessionStartLocked(restored, "load")
-		return
-	}
-
-	// Legacy single-file store → migrate to sessions/.
-	data, err := os.ReadFile(m.storePath)
-	if err != nil {
-		return
-	}
-	var list []*Session
-	if json.Unmarshal(data, &list) != nil {
-		return
-	}
-	kept := 0
-	for _, s := range list {
-		if s == nil || s.ID == "" {
-			continue
-		}
-		// Fresh data only: drop any session whose messages aren't
-		// block-shaped (legacy flat-format history from before the
-		// agent engine rewrite is stale and not migrated).
-		if !messagesAreBlockShaped(s.Messages) {
-			continue
-		}
-		s.State = StateIdle
-		if s.CreatedAt.IsZero() {
-			s.CreatedAt = s.UpdatedAt
-		}
-		if !strings.Contains(s.SystemPrompt, "Response style") {
-			s.SystemPrompt = buildSystemPrompt(s.RoleFilter, s.CustomPrompt, s.CustomRules)
-		}
-		m.sessions[s.ID] = s
-		restored = append(restored, s.ID)
-		kept++
-	}
-	// If nothing survived the block-shape filter, start fresh: drop the old
-	// store. Otherwise write per-session files and remove the legacy blob.
-	if kept == 0 && len(list) > 0 {
-		m.sessions = make(map[string]*Session)
-	}
-	if kept >= 0 {
-		m.saveSessionsLocked()
-	}
-	m.fireSessionStartLocked(restored, "load")
-}
-
-// fireSessionStartLocked launches SessionStart hooks for the given session
-// ids on background goroutines. Must be called with m.mu held (it reads the
-// hook runner directly); hooks.Run executes without any Manager locks.
-func (m *Manager) fireSessionStartLocked(ids []string, source string) {
-	hr := m.hookRunnerLocked()
-	if hr == nil || !hr.Has(hooks.SessionStart) {
-		return
-	}
-	for _, id := range ids {
-		go hr.Run(context.Background(), hooks.SessionStart, "", map[string]any{
-			"session_id": id,
-			"source":     source,
-		})
-	}
-}
-
-// messagesAreBlockShaped reports whether every message uses the block-based
-// content model (each non-empty message has a content array of blocks).
-func messagesAreBlockShaped(msgs []AgentMessage) bool {
-	for _, msg := range msgs {
-		if len(msg.Content) == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (m *Manager) saveSessionLocked(id string) {
-	if m.storePath == "" {
-		return
-	}
-	s, ok := m.sessions[id]
-	if !ok {
-		return
-	}
-	dir := filepath.Join(filepath.Dir(m.storePath), "sessions")
-	_ = os.MkdirAll(dir, 0755)
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err == nil {
-		_ = os.WriteFile(filepath.Join(dir, s.ID+".json"), data, 0644)
-	}
-}
-
-func (m *Manager) saveSessionsLocked() {
-	if m.storePath == "" {
-		return
-	}
-	// Per-session files: each session is one small atomic write instead of a
-	// giant rewritable JSON blob — lazy-loadable, crash-safe, easy to delete.
-	dir := filepath.Join(filepath.Dir(m.storePath), "sessions")
-	_ = os.MkdirAll(dir, 0755)
-	for _, s := range m.sessions {
-		data, err := json.MarshalIndent(s, "", "  ")
-		if err == nil {
-			_ = os.WriteFile(filepath.Join(dir, s.ID+".json"), data, 0644)
-		}
-	}
-	// The legacy single-file store is superseded by sessions/.
-	_ = os.Remove(m.storePath)
-}
-
-// scheduleSave coalesces session JSON writes. A turn can issue many tool
-// calls; each would otherwise rewrite the whole sessions file. The write is
-// deferred ~500ms and always flushed by finishTurn/Stop, so nothing is lost.
-// Safe to call from anywhere (uses its own mutex, not m.mu).
-func (m *Manager) scheduleSave() {
-	m.persistMu.Lock()
-	m.persistDirty = true
-	if m.persistTimer != nil {
-		m.persistTimer.Stop()
-	}
-	m.persistTimer = time.AfterFunc(persistDebounce, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.persistMu.Lock()
-		dirty := m.persistDirty
-		m.persistDirty = false
-		m.persistMu.Unlock()
-		if dirty {
-			m.saveSessionsLocked()
-		}
-	})
-	m.persistMu.Unlock()
 }
 
 // SetDefaultFolder sets the workspace root that sessions without an explicit
@@ -1434,23 +1216,39 @@ func (m *Manager) CompactSession(sessionID string) (*Session, error) {
 		}
 	}
 
-	m.mu.Lock()
+	m.mu.RLock()
 	sess, ok = m.sessions[sessionID]
 	if !ok {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return nil, fmt.Errorf("session %s not found", sessionID)
 	}
-
-	// Keep the first message (initial prompt) and the last 3-4 messages
-	keepTail := 4
-	if len(sess.Messages) < keepTail+2 {
-		keepTail = len(sess.Messages) - 2
+	if len(sess.Messages) <= 4 {
+		m.mu.RUnlock()
+		return sess, nil
 	}
-	recentMsgs := sess.Messages[len(sess.Messages)-keepTail:]
-	firstMsg := sess.Messages[0]
+	snapshotMsgs := make([]AgentMessage, len(sess.Messages))
+	copy(snapshotMsgs, sess.Messages)
+	compactModel := sess.Model
+	m.mu.RUnlock()
 
-	// Build context summary from the truncated messages
-	summary := buildContextSummary(sess.Messages, recentMsgs)
+	splitIdx := selectCarryTail(snapshotMsgs, recentToolResultBudget)
+	prefixMsgs := snapshotMsgs[:splitIdx]
+	recentMsgs := snapshotMsgs[splitIdx:]
+	firstMsg := snapshotMsgs[0]
+
+	// Try LLM structured compaction outside the session lock;
+	// fall back to deterministic buildContextSummary when offline or on error.
+	var summary string
+	if m.llmClient != nil && m.llmClient.GetConfig().APIKey != "" {
+		sumCtx, sumCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if s, err := m.summarizeWithLLM(sumCtx, compactModel, prefixMsgs); err == nil && s != "" {
+			summary = s
+		}
+		sumCancel()
+	}
+	if summary == "" {
+		summary = buildContextSummary(snapshotMsgs, recentMsgs)
+	}
 	if summary == "" {
 		summary = "<CONTEXT_SUMMARY>\nEarlier conversation turns were compacted to optimize context window usage.\n</CONTEXT_SUMMARY>"
 	}
@@ -1467,11 +1265,29 @@ func (m *Manager) CompactSession(sessionID string) (*Session, error) {
 		},
 	}
 
-	compactedMsgs := make([]AgentMessage, 0, 2+len(recentMsgs))
+	m.mu.Lock()
+	sess, ok = m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("session %s not found", sessionID)
+	}
+	// Preserve any messages appended while summarization was in flight.
+	tail := recentMsgs
+	if len(sess.Messages) > len(snapshotMsgs) {
+		tail = append(append([]AgentMessage{}, recentMsgs...), sess.Messages[len(snapshotMsgs):]...)
+	}
+	compactedMsgs := make([]AgentMessage, 0, 2+len(tail))
 	compactedMsgs = append(compactedMsgs, firstMsg, summaryMsg)
-	compactedMsgs = append(compactedMsgs, recentMsgs...)
+	compactedMsgs = append(compactedMsgs, tail...)
+	if cleaned, sanitized := sanitizeRestoredMessages(compactedMsgs); sanitized {
+		compactedMsgs = cleaned
+	}
 
 	sess.Messages = compactedMsgs
+	sess.FrameFacts = nil
+	if sess.Gauge != nil {
+		sess.Gauge.Reset(m.messagesToLLM(compactedMsgs), sess.SystemPrompt, sess.PinnedTools)
+	}
 	sess.UpdatedAt = time.Now()
 	m.saveSessionLocked(sessionID)
 	m.mu.Unlock()
@@ -1508,6 +1324,11 @@ func (m *Manager) SteerMessageWithMode(sessionID string, instruction string, int
 	running := m.runningTurns[sessionID]
 	stepCancel := m.stepCancelFuncs[sessionID]
 	shellID := m.shells[sessionID]
+	if s := m.sessions[sessionID]; s != nil {
+		if cleaned, changed := sanitizeCancelledMessages(s.Messages, 0); changed {
+			s.Messages = cleaned
+		}
+	}
 	m.mu.Unlock()
 
 	if hasSteer && running {
@@ -2153,17 +1974,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 	}
 
-	// Route tools via TypeSafe AI Jev router if enabled.
-	// Jev classifies the user's intent into focused categories (explore, read, modify, execute, git, web, none)
-	// preventing tool hallucinations and excessive schema overhead. The probe
-	// runs concurrently with the context build below: when the router endpoint
-	// is unreachable it blocks for its full client timeout, which otherwise
-	// sits entirely on the critical path before the first token.
+	// Deterministic tool & model execution: keep the full allowed
+	// toolset and the session's configured model pinned across the turn
+	// (no Jev/local small-model routing or fast-tier downgrades on dynamic tasks).
 	var routedTools []llm.ToolDefinition
-	var routeDec *decisions.RouteDecision
 	jevRouted := false
-	routeDone := make(chan struct{})
-	probeStarted := false
 	var lastUserPrompt string
 	m.mu.RLock()
 	if sess := m.sessions[sessionID]; sess != nil {
@@ -2182,69 +1997,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		}
 	}
 	m.mu.RUnlock()
-	if m.jevRouter != nil {
-		m.mu.RLock()
-		sess := m.sessions[sessionID]
-		goal := ""
-		if sess != nil {
-			goal = sess.Progress.CurrentGoal
-			if goal == "" {
-				for i := len(sess.Messages) - 1; i >= 0; i-- {
-					if sess.Messages[i].Role == "user" {
-						for _, b := range sess.Messages[i].Content {
-							if b.Type == "text" && b.Text != "" {
-								goal = b.Text
-								break
-							}
-						}
-						if goal != "" {
-							break
-						}
-					}
-				}
-			}
-		}
-		m.mu.RUnlock()
 
-		m.syncPlugins(sessionID)
-		m.syncMCPTools(ctx)
-
-		// Dynamic skills: refresh the router's live skill list so newly
-		// created/installed skills become routable immediately, no retraining.
-		if m.skillMgr != nil {
-			skillNames := make([]string, 0, 8)
-			for _, s := range m.skillMgr.List() {
-				skillNames = append(skillNames, s.Name)
-			}
-			m.jevRouter.SetSkillNames(skillNames)
-		}
-
-		if goal != "" {
-			probeStarted = true
-			m.mu.RLock()
-			var activeMCP map[string]bool
-			if s := m.sessions[sessionID]; s != nil {
-				activeMCP = cloneBoolMap(s.ActiveMCPServers)
-			}
-			m.mu.RUnlock()
-			allTools := m.toolReg.DefinitionsWithDeferredMCP(activeMCP)
-			go func() {
-				defer close(routeDone)
-				if m.decAdapter != nil {
-					routedTools, routeDec = m.decAdapter.Route(ctx, goal, allTools)
-				} else {
-					routedTools, routeDec = m.jevRouter.Route(ctx, goal, allTools)
-				}
-				m.mu.Lock()
-				m.routingGoals[sessionID] = goal
-				m.mu.Unlock()
-				jevRouted = true
-			}()
-		}
-	}
-	if !probeStarted {
-		close(routeDone)
-	}
+	m.syncPlugins(sessionID)
+	m.syncMCPTools(ctx)
 
 	projectCtx := ""
 	if folder != "" {
@@ -2271,16 +2026,6 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	// Phase tracking line: rides in volatile tail so phase transitions never bust prefix cache.
 	phaseCtx := buildSessionPhaseContext(currentSess, m.isToolAvailableForSession(currentSess, "update_tasks"))
 
-	<-routeDone
-
-	routedCategory := ""
-	if routeDec != nil {
-		routedCategory = routeDec.Category
-	}
-	var panduDec decisions.FullDecision
-	if m.decAdapter != nil && lastUserPrompt != "" {
-		panduDec = m.decAdapter.PredictFullDecision(lastUserPrompt)
-	}
 	m.mu.RLock()
 	turnModel := ""
 	turnHasGoal := false
@@ -2294,12 +2039,7 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	if turnModel == "" && m.llmClient != nil {
 		turnModel = m.llmClient.GetActiveModel()
 	}
-	turnTier := ClassifyTaskTierWithDecision(lastUserPrompt, routedCategory, panduDec, turnHasGoal, turnPlanMode)
-	if turnTier == "fast" && os.Getenv("RAKIT_FAST_TIER") != "0" && m.GetOrchestrationConfig().AutoRoute {
-		if fast := m.resolveModelTier("fast", "routine", turnModel); fast != "" {
-			turnModel = fast
-		}
-	}
+	turnTier := "reasoning"
 
 	// Observability: one accumulator per user turn. It is recorded on every
 	// return path via the deferred call below, so partial/failed turns are
@@ -2345,6 +2085,18 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 	streamTimeoutRetries := 0
 	contextOverflowRetries := 0
 	const maxContextOverflowRetries = 5
+	overflowCompactions := 0
+	unboundThinkingRetries := 0
+	withheldImages := false
+	maxTokenContinuations := 0
+	const maxTokenContinuationLimit = 3
+	proactiveCompacted := false
+	m.mu.RLock()
+	rollbackLen := 0
+	if currentSess != nil {
+		rollbackLen = len(currentSess.Messages)
+	}
+	m.mu.RUnlock()
 	// Long-running turns must survive transient provider and network blips.
 	// Two attempts was too few for a task that runs for hours, so a single
 	// flaky window killed an otherwise healthy turn.
@@ -2376,8 +2128,40 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			isFinalSummaryStep = true
 		}
 		if ctx.Err() != nil {
+			m.mu.Lock()
+			if s := m.sessions[sessionID]; s != nil {
+				if cleaned, changed := sanitizeCancelledMessages(s.Messages, rollbackLen); changed {
+					s.Messages = cleaned
+				}
+			}
+			m.mu.Unlock()
 			m.finishTurn(sessionID, ctx.Err().Error())
 			return
+		}
+		// Proactive context compaction: compact before hitting
+		// an HTTP 400 overflow error when measured/estimated context >= 85% of window.
+		if !proactiveCompacted {
+			m.mu.RLock()
+			s := m.sessions[sessionID]
+			shouldCompact := false
+			if s != nil && len(s.Messages) > 12 {
+				ctxSize := s.ContextTokens
+				if s.Gauge != nil && s.Gauge.Size() > 0 {
+					ctxSize = s.Gauge.Size()
+				}
+				if cw := llm.ContextWindowFor(turnModel); cw > 0 && ctxSize >= (cw*85)/100 {
+					shouldCompact = true
+				}
+			}
+			m.mu.RUnlock()
+			if shouldCompact {
+				proactiveCompacted = true
+				if _, cerr := m.CompactSession(sessionID); cerr != nil {
+					log.Printf("[agent:%s] proactive compaction skipped: %v", sessionID, cerr)
+				} else {
+					log.Printf("[agent:%s] proactively compacted session before context overflow", sessionID)
+				}
+			}
 		}
 
 		// Helper to drain mid-turn user steering prompts from the steering channel
@@ -2486,6 +2270,21 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// Volatile runtime context rides in a trailing system-reminder message
 		// so it never invalidates the cached prefix.
 		var volatileParts []string
+		// Live-facts delta: notify the model in volatile tail when
+		// runtime facts (plan mode, permission mode, model, folder) change mid-run
+		// without mutating the cached system prompt prefix.
+		nowFacts := &LiveFacts{
+			PlanMode:       sess.PermissionMode == string(permission.ModePlan),
+			PermissionMode: sess.PermissionMode,
+			Folder:         folder,
+			Model:          turnModel,
+		}
+		if sess.FrameFacts == nil {
+			sess.FrameFacts = nowFacts.Clone()
+		} else if upd := FrameContextUpdate(sess.FrameFacts, nowFacts); upd != "" {
+			volatileParts = append(volatileParts, upd)
+			sess.FrameFacts = nowFacts.Clone()
+		}
 		if phaseCtx != "" {
 			volatileParts = append(volatileParts, phaseCtx)
 		}
@@ -2505,13 +2304,10 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if isFinalSummaryStep {
 			volatileParts = append(volatileParts, maxStepsPrompt)
 		}
-		if !panduDec.ShouldDelegate && panduDec.Model != "" && turnTier == "fast" {
-			volatileParts = append(volatileParts, "Direct execution preferred: handle with parallel read/search, do not spawn a subagent.")
-		}
-		if !turnHasGoal && readsSinceEdit >= 6 && !editedSinceLastVerify {
+		if (turnPlanMode || sess.ReadOnly) && readsSinceEdit >= 6 && !editedSinceLastVerify {
 			volatileParts = append(volatileParts, "Context gathered (6+ reads). Stop exploring and synthesize your concise answer/design now (keep output focused and under ~1500 words).")
-		} else if turnHasGoal && readsSinceEdit >= 8 && !hasEditedInTurn {
-			volatileParts = append(volatileParts, "ANTI-CONFIRM-LOOP: You have already run 8+ exploration/read commands without writing any code or test. Stop 'let me confirm' reads — start writing/editing the implementation or test file NOW, then run tests to verify.")
+		} else if !turnPlanMode && !sess.ReadOnly && readsSinceEdit >= 8 && !hasEditedInTurn {
+			volatileParts = append(volatileParts, "ANTI-CONFIRM-LOOP: You have already run 8+ exploration/read commands without writing any code or test. If the user asked you to implement, apply, fix, or change something, stop reading and start writing/editing the implementation or test file NOW, then run tests to verify. Only synthesize a text answer if the user only asked a question or review.")
 		}
 		if folder != "" {
 			if gitBlock := buildGitStatusBlock(folder); gitBlock != "" {
@@ -2747,6 +2543,9 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 			dialectScanner = newXMLDialectScanner()
 		} else {
 			messages = append(messages, m.messagesToLLM(history)...)
+			if withheldImages {
+				messages, _ = llm.StripImagesFromMessages(messages)
+			}
 			if volatileContent != "" {
 				messages = append(messages, llm.LLMMessage{Role: llm.RoleUser, Content: volatileContent})
 			}
@@ -2938,6 +2737,30 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				drainAndAppendSteering()
 				continue
 			}
+			if llm.IsThinkingUnboundError(err) && unboundThinkingRetries == 0 {
+				unboundThinkingRetries++
+				log.Printf("[agent:%s] Unbound thinking signature error (%v); stripping thinking blocks and retrying", sessionID, err)
+				m.mu.Lock()
+				if s := m.sessions[sessionID]; s != nil {
+					if cleaned, changed := stripThinkingBlocks(s.Messages); changed {
+						s.Messages = cleaned
+					}
+				}
+				m.mu.Unlock()
+				continue
+			}
+			if llm.IsImageRefusalError(err) && !withheldImages {
+				withheldImages = true
+				log.Printf("[agent:%s] Provider refused request with images (%v); withholding images and retrying", sessionID, err)
+				continue
+			}
+			if isContextOverflowError(err) && overflowCompactions == 0 {
+				overflowCompactions++
+				if _, cerr := m.CompactSession(sessionID); cerr == nil {
+					log.Printf("[agent:%s] Context overflow recovered via structured compaction; retrying step", sessionID)
+					continue
+				}
+			}
 			if isContextOverflowError(err) && transcriptWindowSize > 6 && contextOverflowRetries < maxContextOverflowRetries {
 				contextOverflowRetries++
 				next := transcriptWindowSize / 2
@@ -3091,6 +2914,11 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		// Observability: fold this step's usage into the per-turn record.
 		telTurn.addUsage(resp.TokenUsage.PromptTokens, resp.TokenUsage.CompletionTokens, resp.TokenUsage.CachedTokens)
 		sess.ContextTokens = resp.TokenUsage.PromptTokens
+		if sess.Gauge == nil {
+			sess.Gauge = llm.NewContextGauge(resp.TokenUsage.PromptTokens)
+		} else {
+			sess.Gauge.Record(resp.TokenUsage.PromptTokens)
+		}
 		if sess.TokenUsage.PromptTokens > 0 {
 			totalCached := sess.TokenUsage.CachedTokens
 			totalPrompt := sess.TokenUsage.PromptTokens
@@ -3218,6 +3046,37 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		if isFinalSummaryStep {
 			m.finishTurn(sessionID, "Agent reached maximum reasoning steps and provided summary of accomplishments and remaining work.")
 			return
+		}
+
+		// Pre-execution guards: reject malformed tool JSON arguments
+		// and skip consecutive doom-loop repeats before hitting permissions/execution.
+		if len(toolCalls) > 0 {
+			m.mu.RLock()
+			preDetector := m.loopDetectors[sessionID]
+			m.mu.RUnlock()
+			var runnable []ContentBlock
+			for _, tc := range toolCalls {
+				if tc.ArgError != "" {
+					errText := fmt.Sprintf("<tool_use_error>Invalid arguments for tool %q (%s). Send the call again with complete, valid JSON arguments.</tool_use_error>", tc.Name, tc.ArgError)
+					_ = m.appendToolResult(sessionID, tc, errText, true)
+					if preDetector != nil {
+						preDetector.Record(tc.Name, tc.ArgError, errText)
+					}
+					continue
+				}
+				if preDetector != nil && preDetector.IsConsecutiveDoomLoop(tc.Name, jsonStringMap(tc.Arguments), DefaultDoomLoopBlockThreshold) {
+					errText := fmt.Sprintf("<tool_use_error>%s</tool_use_error>", DoomLoopMessage)
+					_ = m.appendToolResult(sessionID, tc, errText, true)
+					preDetector.Record(tc.Name, jsonStringMap(tc.Arguments), errText)
+					continue
+				}
+				runnable = append(runnable, tc)
+			}
+			toolCalls = runnable
+			if len(toolCalls) == 0 {
+				cleanupStep()
+				continue
+			}
 		}
 
 		// Permission gate: evaluate every call individually. Denied calls get
@@ -3389,39 +3248,12 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 				return
 			}
 
-			// Circuit breaker check: detect repetitive tool loops and consult Pandu-Jev for smart model decisions.
+			// Circuit breaker check: halt if repetitive tool loop persists.
 			m.mu.RLock()
 			detector := m.loopDetectors[sessionID]
-			adapter := m.decAdapter
-			router := m.jevRouter
 			m.mu.RUnlock()
 			if detector != nil {
 				if isLoop, loopTool, count := detector.HasLoop(); isLoop {
-					// Ask Pandu-Jev for smart recovery reflection advice
-					var reflection string
-					if adapter != nil {
-						reflection = adapter.SuggestReflection(loopTool, nil, fmt.Sprintf("Repeated execution %d times without progress", count))
-					} else if router != nil {
-						reflection = router.SuggestReflection(loopTool, nil, fmt.Sprintf("Repeated execution %d times without progress", count))
-					}
-
-					// Pandu-Jev Smart Decision Intervention: on first detection, guide the model to self-correct
-					if reflection != "" && count <= DefaultLoopMaxRepeats+1 {
-						log.Printf("[agent:%s] Pandu-Jev smart loop intervention for %s: %s", sessionID, loopTool, reflection)
-						smartGuidance := fmt.Sprintf("<system-reminder>\n💡 Pandu-Jev Smart Decision Intervention:\nThe tool %q was repeated %d times. Pandu-Jev suggests:\n%s\nPlease adapt your parameters or choose an alternate strategy.\n</system-reminder>", loopTool, count, reflection)
-						m.mu.Lock()
-						if sess := m.sessions[sessionID]; sess != nil {
-							sess.Messages = append(sess.Messages, AgentMessage{
-								ID:        uuid.New().String(),
-								Role:      "user",
-								Content:   []ContentBlock{{Type: "text", Text: smartGuidance}},
-								Timestamp: time.Now(),
-							})
-						}
-						m.mu.Unlock()
-						continue // Continue reasoning loop with Pandu-Jev reflection!
-					}
-
 					warnMsg := FormatLoopWarning(loopTool, count)
 					log.Printf("[agent:%s] %s", sessionID, warnMsg)
 					m.finishTurn(sessionID, warnMsg)
@@ -3448,6 +3280,26 @@ func (m *Manager) runAgentTurn(ctx context.Context, sessionID string) {
 		cleanupStep()
 		if drainAndAppendSteering() {
 			continue // Continue reasoning loop with user's steering directives!
+		}
+
+		// Max-Tokens Auto-Continuation:
+		// If the model hit the output token limit without emitting tool calls,
+		// automatically continue so long answers/plans are not cut off mid-sentence.
+		if len(toolCalls) == 0 && strings.EqualFold(resp.FinishReason, "length") && strings.TrimSpace(resp.Content) != "" && !isFinalSummaryStep && maxTokenContinuations < maxTokenContinuationLimit {
+			maxTokenContinuations++
+			log.Printf("[agent:%s] Response hit max_tokens (finish_reason=length); auto-continuing (%d/%d)",
+				sessionID, maxTokenContinuations, maxTokenContinuationLimit)
+			m.mu.Lock()
+			sess.Messages = append(sess.Messages, AgentMessage{
+				ID:   uuid.New().String(),
+				Role: "user",
+				Content: []ContentBlock{
+					{Type: "text", Text: "Your previous response was cut off because it reached the output token limit. Continue directly from where you left off without repeating what you already wrote."},
+				},
+				Timestamp: time.Now(),
+			})
+			m.mu.Unlock()
+			continue
 		}
 
 		// Empty Response Guard:
@@ -3748,7 +3600,10 @@ func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string,
 
 	// Auto-record file read state for write/edit operations on existing files so
 	// models are never blocked by arbitrary "File has not been read yet" gate errors.
-	if (block.Name == "write" || block.Name == "edit") && block.Arguments != nil {
+	// Acquire per-file write lock for mutating file tools so concurrent/subagent
+	// read-modify-write operations on the same path serialize cleanly.
+	unlockFile := func() {}
+	if isFileMutationTool(block.Name) && block.Arguments != nil {
 		pathArg, _ := block.Arguments["path"].(string)
 		if pathArg == "" {
 			pathArg, _ = block.Arguments["target_file"].(string)
@@ -3766,12 +3621,14 @@ func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string,
 			if _, statErr := os.Stat(p); statErr == nil {
 				m.fileStateFor(sessionID).MarkRead(p)
 			}
+			unlockFile = m.fileStateFor(sessionID).AcquireFileLock(p)
 		}
 	}
 
 	m.emitToolStart(sessionID, block, currentTurn)
 
 	res, err := m.toolReg.Execute(toolCtx, block.Name, jsonStringMap(block.Arguments))
+	unlockFile()
 	var contentStr string
 	var display map[string]any
 	isErr := false
@@ -3781,13 +3638,7 @@ func (m *Manager) executeToolCallDetailed(ctx context.Context, sessionID string,
 		if len(argDisplay) > 2000 {
 			argDisplay = argDisplay[:2000] + "... (truncated)"
 		}
-		reflAdvice := ""
-		if m.jevRouter != nil {
-			if r := m.jevRouter.SuggestReflection(block.Name, block.Arguments, err.Error()); r != "" {
-				reflAdvice = "\n\n💡 " + r
-			}
-		}
-		contentStr = fmt.Sprintf("<tool_use_error>\nTool %q failed with error:\n%v\n\nArguments provided:\n%s%s\n\nPlease verify tool arguments, adjust parameter values, and retry.\n</tool_use_error>", block.Name, err, argDisplay, reflAdvice)
+		contentStr = fmt.Sprintf("<tool_use_error>\nTool %q failed with error:\n%v\n\nArguments provided:\n%s\n\nPlease verify tool arguments, adjust parameter values, and retry.\n</tool_use_error>", block.Name, err, argDisplay)
 		isErr = true
 	} else {
 		normalized := normalizeToolResult(res)
@@ -3928,20 +3779,8 @@ func (m *Manager) finishTurn(sessionID string, errMsg string) {
 	isCancel := errMsg != "" && strings.Contains(strings.ToLower(errMsg), "canceled")
 	// Routing feedback: attribute the turn outcome to the last routed prompt
 	// (success | error | user_stop) so the trainer can mine misroutes.
-	fbPrompt := m.routingGoals[sessionID]
-	fbUsed := m.usedToolsTurn[sessionID]
 	delete(m.routingGoals, sessionID)
 	delete(m.usedToolsTurn, sessionID)
-	if m.jevRouter != nil && fbPrompt != "" {
-		outcome := "success"
-		switch {
-		case isCancel:
-			outcome = "user_stop"
-		case errMsg != "":
-			outcome = "error"
-		}
-		m.jevRouter.RecordRoutingOutcome(fbPrompt, outcome, errMsg, fbUsed)
-	}
 	if errMsg != "" && !isCancel {
 		if len(sess.Messages) > 0 && sess.Messages[len(sess.Messages)-1].Role == "assistant" && len(sess.Messages[len(sess.Messages)-1].Content) == 0 {
 			sess.Messages[len(sess.Messages)-1].Content = []ContentBlock{
@@ -4607,16 +4446,9 @@ func (b *sessionBridge) SelectSubagent(task string) (map[string]any, error) {
 	return res, nil
 }
 
-// ClassifyTaskTier routes routine tasks to the "fast" tier (offloading them from
-// reasoning models) while preserving "reasoning" for complex planning,
-// architecture, debugging, and multi-file engineering tasks.
+// ClassifyTaskTier routes routine tasks to the "fast" tier while preserving
+// "reasoning" for complex planning, architecture, debugging, and engineering tasks.
 func ClassifyTaskTier(prompt string, category string, hasActiveGoal bool, isPlanMode bool) string {
-	return ClassifyTaskTierWithDecision(prompt, category, decisions.FullDecision{}, hasActiveGoal, isPlanMode)
-}
-
-// ClassifyTaskTierWithDecision combines Pandu-Micro's multi-head neural decision
-// (<40µs) with explicit guardrails to route routine tasks to the "fast" tier.
-func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.FullDecision, hasActiveGoal bool, isPlanMode bool) string {
 	if hasActiveGoal || isPlanMode || category == "planning" {
 		return "reasoning"
 	}
@@ -4627,9 +4459,10 @@ func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.
 	reasoningKeywords := []string{
 		"architect", "refactor", "design ", "debug", "root cause",
 		"race condition", "security audit", "vulnerability", "migrate",
-		"optimize", "implement ", "build a ", "create a new ", "fix ",
+		"optimize", "implement", "build a ", "create a new ", "fix ",
 		"perbaiki", "arsitektur", "investigasi", "analisis mendalam",
 		"step by step", "deep dive", "lanjutkan", "kerjakan", "porting", "port ",
+		"terapkan", "eksekusi", "lakukan", "buatkan", "tambahkan", "apply", "execute",
 	}
 	for _, kw := range reasoningKeywords {
 		if strings.Contains(p, kw) {
@@ -4641,24 +4474,12 @@ func ClassifyTaskTierWithDecision(prompt string, category string, dec decisions.
 			return "fast"
 		}
 	}
-	if dec.NeedsTools > 0 && dec.NeedsTools < 0.40 {
-		return "fast"
-	}
-	if (dec.ShouldDelegate && dec.DelegateConf >= 0.65) || strings.EqualFold(dec.Role, "planning") {
-		return "reasoning"
-	}
-	switch dec.Category {
-	case "read", "git", "explore", "none":
-		if !dec.ShouldDelegate {
-			return "fast"
-		}
-	}
 	return "fast"
 }
 
 // resolveModelTier maps a model tier ('weak' / 'fast' / 'strong' / 'inherit' / ”) or explicit model name
 // to a concrete model based on the parent session's provider or configuration.
-// Maki Garbage Collector pattern: Weak/Fast models (Flash, Haiku, Mini, DeepSeek-Chat) handle routine work;
+// Garbage Collector tiering: Weak/Fast models (Flash, Haiku, Mini, DeepSeek-Chat) handle routine work;
 // Strong models (Opus, Sonnet, Pro, Reasoner) retain master coordination.
 func (m *Manager) resolveModelTier(tier string, role string, parentModel string) string {
 	cleanTier := strings.ToLower(strings.TrimSpace(tier))
@@ -4754,8 +4575,8 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 	var matchedDef AgentDefinition
 	hasMatchedDef := false
 
-	if role == "" || strings.EqualFold(role, "auto") || strings.EqualFold(role, "jev") {
-		var dec *decisions.SubagentDecision
+	if role == "" || strings.EqualFold(role, "auto") {
+		var dec *SubagentDecision
 		matchedDef, dec = b.m.DecideSubagentForTask(task)
 		hasMatchedDef = true
 		role = matchedDef.ID
@@ -4840,7 +4661,7 @@ func (b *sessionBridge) SpawnSubagentWithModel(task string, role string, model s
 		}
 	}
 
-	// Model tiering resolution (Maki pattern): resolve 'weak', 'strong', or configured default tier
+	// Model tiering resolution: resolve 'weak', 'strong', or configured default tier
 	if subModel == "" {
 		cfgTier := strings.TrimSpace(b.m.GetOrchestrationConfig().DefaultSubagentTier)
 		if cfgTier != "" && !strings.EqualFold(cfgTier, "auto") {
@@ -6131,9 +5952,6 @@ func (m *Manager) GetUsageSummary() map[string]interface{} {
 	}
 
 	jevStats := map[string]interface{}{}
-	if m.jevRouter != nil {
-		jevStats = m.jevRouter.GetStats()
-	}
 
 	return map[string]interface{}{
 		"totals": map[string]interface{}{
@@ -6438,14 +6256,18 @@ func (msg *AgentMessage) appendThinking(delta string) {
 
 func (msg *AgentMessage) addToolCall(tc *llm.ToolCall) {
 	var args map[string]any
-	if tc.Function.Arguments != "" {
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+	var argErr string
+	if strings.TrimSpace(tc.Function.Arguments) != "" {
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			argErr = err.Error()
+		}
 	}
 	msg.Content = append(msg.Content, ContentBlock{
 		Type:       "tool_call",
 		ToolCallID: tc.ID,
 		Name:       tc.Function.Name,
 		Arguments:  args,
+		ArgError:   argErr,
 	})
 }
 
@@ -6635,6 +6457,11 @@ func (m *Manager) StopTurn(sessionID string) {
 		delete(m.stepCancelFuncs, sessionID)
 	}
 	shellID := m.shells[sessionID]
+	if s := m.sessions[sessionID]; s != nil {
+		if cleaned, changed := sanitizeCancelledMessages(s.Messages, 0); changed {
+			s.Messages = cleaned
+		}
+	}
 	m.mu.Unlock()
 
 	// If there's an active shell running a command, interrupt it immediately (send Ctrl-C)
@@ -6963,6 +6790,7 @@ Instruction precedence: this system prompt defines your rules for this session; 
 - **Parallel & Surgical**: Batch independent read/search/list calls in one turn ('read_multiple' for >1 file). Use 'index' first on source files to locate ranges before 'read'. Use 'edit' / 'multiedit' for existing files and 'write' only for new files; never rewrite whole files or echo code in prose.
 - **No Confirm Loops**: Gather context in 1–2 parallel read batches, then write code/tests immediately. Never pause mid-execution to ask permission when the user already asked you to implement or fix something. On 'tool_use_error', adapt arguments instead of repeating the same call.
 - **Verify**: Run the relevant tests/build via 'bash' after edits. For long builds/servers, use 'background_shell' (or 'bash' with 'run_in_background: true') + 'schedule' rather than polling in a loop.
+- **Objectivity & Conventions**: Prioritize technical accuracy over validating assumptions; disagree respectfully when necessary. Never assume a library is available—check project dependency files first. Never commit, push, or force-push unless explicitly asked.
 - **Extensibility & Memory**: Use 'load_skill' when a task matches <available_skills>, 'load_mcp_tools' before calling deferred MCP server tools, 'web_fetch'/'web_search' for docs, and 'recall_memory'/'search_brain' when historical project context is needed.
 `)
 	sb.WriteString("\n## Role\n")

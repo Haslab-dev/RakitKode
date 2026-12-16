@@ -470,6 +470,7 @@ func (r *Registry) Execute(ctx context.Context, name string, rawArgs string) (in
 	if args == nil {
 		args = make(map[string]interface{})
 	}
+	args = SanitizeToolInput(args, spec.Parameters)
 
 	if spec.Parameters != nil {
 		if valErr := ValidateJSONSchema(args, spec.Parameters); valErr != nil {

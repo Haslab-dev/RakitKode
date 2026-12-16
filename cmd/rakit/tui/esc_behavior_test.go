@@ -3,8 +3,8 @@ package tui
 import (
 	"testing"
 
-	"github.com/Haslab-dev/RakitKode/tools"
 	tea "charm.land/bubbletea/v2"
+	"github.com/Haslab-dev/RakitKode/tools"
 )
 
 func TestEscNeverQuitsAndCtrlCExits(t *testing.T) {

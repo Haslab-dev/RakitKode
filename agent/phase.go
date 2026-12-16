@@ -79,8 +79,11 @@ func inferSessionPhase(sess *Session) string {
 		}
 	}
 
-	// 1. Wrapup: a task list exists, everything is completed.
-	if len(sess.Tasks) > 0 {
+	// 1. Wrapup: a task list exists, everything is completed, and either the
+	// current turn has already executed tools or the user asked to wrap up.
+	// At the very start of a brand-new user turn (len(turnTools) == 0), stale
+	// completed tasks from an earlier turn must not force PhaseWrapup.
+	if len(sess.Tasks) > 0 && len(turnTools) > 0 {
 		allDone := true
 		anyInProgress := false
 		for _, t := range sess.Tasks {

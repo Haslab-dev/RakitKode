@@ -3,14 +3,18 @@ package agent
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
 const (
-	DefaultLoopWindowSize = 10
-	DefaultLoopMaxRepeats = 4
+	DefaultLoopWindowSize         = 10
+	DefaultLoopMaxRepeats         = 4
+	DefaultDoomLoopBlockThreshold = 3
+	DoomLoopMessage               = "Doom loop detected: the same tool was called repeatedly with identical arguments without making progress. Change your approach or arguments."
 )
 
 // ToolExecutionSignature represents an observed tool interaction (name, input, and result).
@@ -51,12 +55,52 @@ func NewLoopDetector(windowSize, maxRepeats int) *LoopDetector {
 	}
 }
 
+// NormalizeJSONInput canonicalizes JSON tool arguments by sorting object keys
+// and trimming string values so key reordering or outer whitespace does not
+// bypass loop detection. Falls back to strings.TrimSpace for non-JSON inputs.
+func NormalizeJSONInput(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	v = trimJSONStrings(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+func trimJSONStrings(v any) any {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case []any:
+		for i, item := range val {
+			val[i] = trimJSONStrings(item)
+		}
+		return val
+	case map[string]any:
+		for k, item := range val {
+			val[k] = trimJSONStrings(item)
+		}
+		return val
+	default:
+		return v
+	}
+}
+
 // ComputeSignature calculates a stable hex-encoded SHA-256 hash for a tool execution.
 func ComputeSignature(toolName, input, output string) string {
+	normInput := NormalizeJSONInput(input)
 	h := sha256.New()
 	io.WriteString(h, toolName)
 	io.WriteString(h, "\x00")
-	io.WriteString(h, input)
+	io.WriteString(h, normInput)
 	io.WriteString(h, "\x00")
 	io.WriteString(h, output)
 	io.WriteString(h, "\x00")
@@ -65,10 +109,11 @@ func ComputeSignature(toolName, input, output string) string {
 
 // ComputeInputHash calculates a stable hex-encoded SHA-256 hash for a tool input.
 func ComputeInputHash(toolName, input string) string {
+	normInput := NormalizeJSONInput(input)
 	h := sha256.New()
 	io.WriteString(h, toolName)
 	io.WriteString(h, "\x00")
-	io.WriteString(h, input)
+	io.WriteString(h, normInput)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -134,6 +179,18 @@ func (d *LoopDetector) Record(toolName, input, output string) (bool, int, string
 	}
 
 	return false, maxCount, ""
+}
+
+// IsConsecutiveDoomLoop checks before tool execution whether the exact same
+// (toolName, normalized input) has already run consecutively >= threshold-1 times.
+func (d *LoopDetector) IsConsecutiveDoomLoop(toolName, input string, threshold int) bool {
+	if threshold <= 1 {
+		threshold = DefaultDoomLoopBlockThreshold
+	}
+	inputHash := ComputeInputHash(toolName, input)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.consecutiveInputHash == inputHash && d.consecutiveInputCount >= threshold-1
 }
 
 // HasLoop checks if a loop has been flagged.

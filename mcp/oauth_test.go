@@ -24,11 +24,11 @@ func TestOAuthDiscoveryAndOpenCodeTokenReuse(t *testing.T) {
 			})
 		case "/.well-known/oauth-authorization-server":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"authorization_endpoint":              srv.URL + "/authorize",
-				"token_endpoint":                      srv.URL + "/token",
-				"registration_endpoint":               srv.URL + "/register",
+				"authorization_endpoint":                srv.URL + "/authorize",
+				"token_endpoint":                        srv.URL + "/token",
+				"registration_endpoint":                 srv.URL + "/register",
 				"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
-				"scopes_supported":                    []string{"mcp:connect"},
+				"scopes_supported":                      []string{"mcp:connect"},
 			})
 		case "/register":
 			_ = json.NewEncoder(w).Encode(map[string]any{

@@ -115,7 +115,7 @@ var (
 	ctxWarnStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	ctxCritStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
 
-	// Modern Pill & Badge Styles (San & Maki parity)
+	// Modern Pill & Badge Styles
 	brandPillStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("230")).
@@ -367,7 +367,7 @@ var (
 )
 
 func strPtr(s string) *string { return &s }
-func boolPtr(b bool) *bool  { return &b }
+func boolPtr(b bool) *bool    { return &b }
 
 func mdRenderer(width int) (*glamour.TermRenderer, error) {
 	mdMu.Lock()

@@ -80,6 +80,16 @@ func TestInferSessionPhase(t *testing.T) {
 			t.Fatal("in-progress tasks must block wrapup")
 		}
 	})
+
+	t.Run("new user turn with no tools does not force wrapup from prior tasks", func(t *testing.T) {
+		sess := phaseSession([]AgentMessage{u("okay terapkan swagger di kilatjs & kilatpy")}, []TaskItem{
+			{ID: "1", Status: TaskCompleted},
+			{ID: "2", Status: TaskCompleted},
+		})
+		if got := inferSessionPhase(sess); got == PhaseWrapup {
+			t.Fatalf("new user turn before any tool calls must not return wrapup, got %s", got)
+		}
+	})
 }
 
 func TestBuildSessionPhaseContext(t *testing.T) {

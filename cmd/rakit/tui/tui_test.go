@@ -214,7 +214,7 @@ func TestToolOutputExpandToggle(t *testing.T) {
 
 	idx := m.toolLines["x1"]
 	collapsed := m.renderToolBlock(idx)
-	if !strings.Contains(collapsed, "+ 9 more") {
+	if !strings.Contains(collapsed, "+ 11 more") {
 		t.Fatalf("collapsed preview should note hidden lines: %q", collapsed)
 	}
 	m.toggleToolOutput()
@@ -222,7 +222,7 @@ func TestToolOutputExpandToggle(t *testing.T) {
 		t.Fatal("ctrl+o should expand the newest finished tool block")
 	}
 	expanded := m.renderToolBlock(idx)
-	if strings.Contains(expanded, "+ 9 more") {
+	if strings.Contains(expanded, "+ 11 more") {
 		t.Fatalf("expanded render should show full output, not the note: %q", expanded)
 	}
 	if strings.Count(expanded, "line") != 12 {

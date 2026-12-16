@@ -10,13 +10,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Haslab-dev/RakitKode/agent"
 	"github.com/Haslab-dev/RakitKode/brain"
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/hooks"
 	"github.com/Haslab-dev/RakitKode/index"
@@ -278,8 +277,6 @@ func New(opts Options) (*Engine, error) {
 		Workspace:    workspace,
 	})
 	mgr.SetDefaultFolder(workspace)
-	decAdapter := decisions.NewDecisionsFileAdapter(filepath.Join(home, "decisions.json"), decisions.NewRouter("", home))
-	mgr.SetDecisionAdapter(decAdapter)
 
 	e := &Engine{
 		bus:       bus,
@@ -298,9 +295,11 @@ func New(opts Options) (*Engine, error) {
 	}
 
 	if opts.ConnectMCP {
-		if err := mcpMgr.ConnectAll(context.Background()); err != nil {
+		mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := mcpMgr.ConnectAll(mcpCtx); err != nil {
 			log.Printf("[engine] mcp connect: %v", err)
 		}
+		mcpCancel()
 		for _, s := range mcpMgr.ListServers() {
 			if s.Enabled && s.Status == "error" {
 				log.Printf("[engine] mcp server %q failed: %s", s.Name, s.LastError)
@@ -310,6 +309,31 @@ func New(opts Options) (*Engine, error) {
 	}
 
 	return e, nil
+}
+
+// ConnectMCPAsync connects enabled MCP servers in the background and registers
+// their tools once ready so interactive TUI startup is never blocked by npm/python
+// MCP server handshakes.
+func (e *Engine) ConnectMCPAsync(ctx context.Context) {
+	if e == nil || e.mcpMgr == nil {
+		return
+	}
+	go func() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		mcpCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := e.mcpMgr.ConnectAll(mcpCtx); err != nil {
+			log.Printf("[engine] async mcp connect: %v", err)
+		}
+		for _, s := range e.mcpMgr.ListServers() {
+			if s.Enabled && s.Status == "error" {
+				log.Printf("[engine] mcp server %q failed: %s", s.Name, s.LastError)
+			}
+		}
+		e.RegisterMCPTools()
+	}()
 }
 
 // SetPermissionMode overrides the collaboration mode for one session.

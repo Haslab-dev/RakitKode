@@ -3,6 +3,30 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.10.0 — 2026-12-16
+
+### Added
+- **Production Agent Loop & Frame Stability (`agent/frame.go`, `agent/agent.go`)**:
+  - Added `LiveFacts` and `FrameContextUpdate` (`<context-update>` delta injection) to keep the system prompt and tool schema prefix stable for KV-cache hits.
+  - Added `FinishReason == "length"` (`max_tokens`) auto-continuation, `IsThinkingUnboundError` recovery (`stripThinkingBlocks`), and `Withheld Images` wire fallback (`llm/image_fallback.go`).
+- **History Sanitization & Pre-Execution Guards (`agent/history_sanitize.go`, `agent/loop_detector.go`, `agent/message.go`)**:
+  - Added `sanitizeRestoredMessages` and `sanitizeCancelledMessages` on session load, compaction, and turn cancellation to prevent orphaned `tool_result` or dangling `tool_call` errors.
+  - Added pre-execution normalized JSON doom-loop blocking (`IsConsecutiveDoomLoop`) and explicit `ArgError` rejection for malformed JSON tool arguments.
+- **Structured Compaction & Context Gauge (`agent/compaction.go`, `llm/context_gauge.go`, `llm/retry.go`, `llm/models.go`)**:
+  - Added budget-aware compaction (`collapseToolResults`, `selectCarryTail`, `summarizeWithLLM` with deterministic fallback), `ContextGauge` tracking, proactive pre-overflow compaction, per-failure-kind `RetryPolicy`, and `ProbeServedContextWindow` for local servers.
+- **Tool Hardening & Observability (`tools/file_state.go`, `tools/deadline.go`, `tools/sanitize.go`, `agent/ledger.go`, `agent/otel.go`)**:
+  - Added canonical file keys, SHA-256 digest staleness checks, per-file write mutexes (`AcquireFileLock`), pause-aware `Deadline`, `SanitizeToolInput`, `RunLedger`, and lightweight JSONL `EmitOTelSpan`.
+
+### Performance
+- **Instant TUI Startup (`mcp/connection.go`, `engine/engine.go`, `cmd/rakit/main.go`)**:
+  - Parallelized MCP server startup with a 15s per-server timeout and added `Engine.ConnectMCPAsync` so `rakit` TUI/interactive modes launch immediately without blocking on `npx`/`python` MCP handshakes.
+
+### Fixed & Removed
+- **Eliminated Repeated Summary/Plan Loops (`agent/agent.go`, `agent/goal.go`, `agent/phase.go`)**:
+  - Scoped `"Stop exploring..."` to read-only/plan mode, recognized action triggers (`"terapkan"`, `"apply"`, `"execute"`, etc.) in `DetectGoalIntent` and `ClassifyTaskTier`, and prevented stale completed `sess.Tasks` from forcing `PhaseWrapup` at the start of a new user turn.
+- **Codebase Cleanup (`decisions/`, `scripts/`, `cordis/`, `llm/reasoning.go`, `tools/skills_plugins_memory.go`)**:
+  - Removed the `decisions` (Jev/Pandu-Micro local weight model), `scripts`, and `cordis` packages, and modularized `agent/session_store.go`, `llm/reasoning.go`, and `tools/skills_plugins_memory.go`.
+
 ## v0.9.10 — 2026-12-14
 
 ### Fixed

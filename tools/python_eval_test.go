@@ -43,7 +43,7 @@ func TestPythonEvalTool(t *testing.T) {
 		t.Errorf("expected stdout '6', got %q", mPrint["stdout"])
 	}
 
-	// 3. Pre-bound rakit workspace bridge (Maki code_execution parity)
+	// 3. Pre-bound rakit workspace bridge
 	tmpDir := t.TempDir()
 	sampleFile := filepath.Join(tmpDir, "test.txt")
 	if err := os.WriteFile(sampleFile, []byte("line 1\nline 2\nline 3\n"), 0644); err != nil {

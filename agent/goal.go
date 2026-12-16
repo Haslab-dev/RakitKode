@@ -195,10 +195,22 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		}
 	}
 
-	// Strippable polite prefixes before checking action verbs
-	for _, prefix := range []string{"tolong bantu ", "tolong dong ", "tolong kamu ", "tolong ", "bantu ", "mohon ", "please help ", "please "} {
-		if strings.HasPrefix(candidate, prefix) {
-			candidate = strings.TrimPrefix(candidate, prefix)
+	// Strippable conversational/polite prefixes before checking action verbs
+	politePrefixes := []string{
+		"tolong bantu ", "tolong dong ", "tolong kamu ", "tolong ", "bantu ", "mohon ",
+		"please help ", "please ", "okay ", "ok ", "oke ", "baik ", "sip ",
+		"let's go ", "lets go ", "go ahead ", "sekarang ", "lanjut ", "gas ",
+	}
+	for {
+		stripped := false
+		for _, prefix := range politePrefixes {
+			if strings.HasPrefix(candidate, prefix) {
+				candidate = strings.TrimSpace(strings.TrimPrefix(candidate, prefix))
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
 			break
 		}
 	}
@@ -210,6 +222,7 @@ func DetectGoalIntent(text string) (isGoal bool, objective string, maxContinuati
 		"solve", "debug", "repair", "resolve", "make tests pass", "clean up", "rewrite",
 		"port", "porting", "integrate", "tambahkan", "tambah", "add", "update", "ubah", "ganti",
 		"modify", "setup", "configure", "pasang", "install", "kerjakan", "lanjutkan",
+		"terapkan", "eksekusi", "lakukan", "jalankan", "apply", "execute", "do it",
 	}
 
 	isAction := false

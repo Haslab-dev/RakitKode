@@ -4,7 +4,7 @@ import (
 	"context"
 )
 
-// toolSearchTool creates the tool_search meta-tool for dynamic tool discovery (Maki & San parity).
+// toolSearchTool creates the tool_search meta-tool for dynamic tool discovery.
 // It enables the agent to search and discover available tools across core tools and MCP servers
 // on-demand without bloating every turn's prompt context with dozens of unused schemas.
 func toolSearchTool(r *Registry) ToolSpec {

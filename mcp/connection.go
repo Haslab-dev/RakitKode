@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -347,17 +348,25 @@ func (m *Manager) connectAll(ctx context.Context) error {
 	m.connections = make(map[string]*serverConnection)
 	m.connMu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, cfg := range servers {
-		conn, err := m.connectServer(ctx, cfg)
-		if err != nil {
-			// Log and continue; a broken server should not block the
-			m.lastErr.Store(cfg.Name, err)
-			continue
-		}
-		m.connMu.Lock()
-		m.connections[cfg.Name] = conn
-		m.connMu.Unlock()
+		wg.Add(1)
+		go func(c ServerConfig) {
+			defer wg.Done()
+			srvCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			conn, err := m.connectServer(srvCtx, c)
+			if err != nil {
+				// Log and continue; a broken server should not block others.
+				m.lastErr.Store(c.Name, err)
+				return
+			}
+			m.connMu.Lock()
+			m.connections[c.Name] = conn
+			m.connMu.Unlock()
+		}(cfg)
 	}
+	wg.Wait()
 	return nil
 }
 

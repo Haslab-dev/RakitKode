@@ -34,12 +34,12 @@ type OAuthToken struct {
 }
 
 type oauthMetadata struct {
-	AuthorizationEndpoint           string   `json:"authorization_endpoint"`
-	TokenEndpoint                   string   `json:"token_endpoint"`
-	RegistrationEndpoint            string   `json:"registration_endpoint"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	RegistrationEndpoint              string   `json:"registration_endpoint"`
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
-	ScopesSupported                 []string `json:"scopes_supported"`
-	DiscoveredScope                 string   `json:"-"`
+	ScopesSupported                   []string `json:"scopes_supported"`
+	DiscoveredScope                   string   `json:"-"`
 }
 
 func (m *Manager) oauthStorePath() string {

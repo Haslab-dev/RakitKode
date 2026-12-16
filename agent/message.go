@@ -19,6 +19,7 @@ type ContentBlock struct {
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	Name       string         `json:"name,omitempty"`
 	Arguments  map[string]any `json:"arguments,omitempty"`
+	ArgError   string         `json:"arg_error,omitempty"`
 
 	// Tool-result fields (type == "tool_result").
 	IsError bool `json:"is_error,omitempty"`

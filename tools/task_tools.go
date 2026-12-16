@@ -346,7 +346,7 @@ func updateTasksTool() ToolSpec {
 	}
 }
 
-// taskTool implements Maki-style Subagents as "Garbage Collectors".
+// taskTool implements Subagents as "Garbage Collectors".
 // When delegating research or search, a subagent is spawned with its own isolated context window.
 // The subagent can run dozens of searches, greps, and dead ends.
 // When finished, the subagent's full context is discarded ("garbage collected"), returning only

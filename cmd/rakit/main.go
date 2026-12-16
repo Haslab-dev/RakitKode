@@ -22,7 +22,6 @@ import (
 
 	"github.com/Haslab-dev/RakitKode/agent"
 	"github.com/Haslab-dev/RakitKode/cmd/rakit/tui"
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/engine"
 	"github.com/Haslab-dev/RakitKode/events"
 )
@@ -85,8 +84,6 @@ func run(args []string) int {
 		return cmdSessions()
 	case "doctor":
 		return cmdDoctor(args[1:])
-	case "benchmark":
-		return cmdBenchmark(args[1:])
 	case "agentconfig":
 		return cmdAgentConfig(args[1:])
 	case "import":
@@ -156,13 +153,13 @@ func parseRunFlags(args []string) (*runFlags, []string) {
 	return f, positional
 }
 
-func newEngine(f *runFlags) (*engine.Engine, error) {
+func newEngine(f *runFlags, connectMCP bool) (*engine.Engine, error) {
 	return engine.New(engine.Options{
 		Home:        f.home,
 		Workspace:   f.cwd,
 		Model:       f.model,
 		Yolo:        f.yolo,
-		ConnectMCP:  true,
+		ConnectMCP:  connectMCP,
 		EnableBrain: true,
 	})
 }
@@ -183,7 +180,7 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
-	e, err := newEngine(f)
+	e, err := newEngine(f, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rakit:", err)
 		return 1
@@ -193,7 +190,7 @@ func cmdRun(args []string) int {
 			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
 			return 1
 		}
-		e, err = newEngine(f)
+		e, err = newEngine(f, true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "rakit:", err)
 			return 1
@@ -401,7 +398,7 @@ func cmdInteractive(args []string) int {
 		return 2
 	}
 
-	e, err := newEngine(f)
+	e, err := newEngine(f, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rakit:", err)
 		return 1
@@ -411,7 +408,7 @@ func cmdInteractive(args []string) int {
 			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
 			return 1
 		}
-		e, err = newEngine(f)
+		e, err = newEngine(f, false)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "rakit:", err)
 			return 1
@@ -421,6 +418,7 @@ func cmdInteractive(args []string) int {
 			return 1
 		}
 	}
+	e.ConnectMCPAsync(context.Background())
 
 	sess, err := e.Manager().CreateSession("rakit interactive", agent.RoleCoding, e.Workspace())
 	if err != nil {
@@ -482,7 +480,7 @@ func cmdTUI(args []string) int {
 		return 2
 	}
 	quietEngineLogs(f.home)
-	e, err := newEngine(f)
+	e, err := newEngine(f, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rakit:", err)
 		return 1
@@ -492,7 +490,7 @@ func cmdTUI(args []string) int {
 			fmt.Fprintln(os.Stderr, "rakit:", engine.ErrNoProvider)
 			return 1
 		}
-		e, err = newEngine(f)
+		e, err = newEngine(f, false)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "rakit:", err)
 			return 1
@@ -502,6 +500,7 @@ func cmdTUI(args []string) int {
 			return 1
 		}
 	}
+	e.ConnectMCPAsync(context.Background())
 
 	sessID := f.session
 	if sessID == "" && f.cont {
@@ -632,39 +631,4 @@ func copyDir(src, dst string) error {
 		}
 	}
 	return nil
-}
-
-func cmdBenchmark(args []string) int {
-	fs := flag.NewFlagSet("benchmark", flag.ContinueOnError)
-	apiKey := fs.String("api-key", "", "TypeSafe Jev API key (default: $TYPESAFE_API_KEY or embedded live key)")
-	localIters := fs.Int("local-iters", 2000, "number of local model iterations")
-	jevIters := fs.Int("jev-iters", 10, "number of live Jev API HTTP roundtrips")
-	jsonOut := fs.Bool("json", false, "output report as JSON")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	if !*jsonOut {
-		fmt.Println("🚀 Initializing Rakit empirical benchmark...")
-		fmt.Printf("   Testing Local Small Neural Model against Live Jev API...\n\n")
-	}
-
-	report, err := decisions.RunBenchmarkSuite(*apiKey, *localIters, *jevIters)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
-		return 1
-	}
-
-	if *jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(report); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to marshal json: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
-	fmt.Print(report.String())
-	return 0
 }

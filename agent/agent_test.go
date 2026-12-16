@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/Haslab-dev/RakitKode/mcp"
@@ -925,61 +924,9 @@ func TestManager_PanduMicroDefaultsAndJevToggle(t *testing.T) {
 	mcpMgr := mcp.NewManager(tempDir)
 
 	mgr := NewManager(llmClient, toolReg, skillMgr, pluginMgr, mcpMgr, nil, bus, tempDir)
-
-	// 1. Initial State: Pandu-Micro default, Jev disabled, ModeLocalOnly
-	adapter := mgr.GetDecisionAdapter()
-	if adapter == nil {
-		t.Fatal("expected decision adapter on manager")
-	}
-	status := adapter.GetStatus()
-	if status.ModelVersion != "pandu-micro" {
-		t.Errorf("expected default model version 'pandu-micro', got %q", status.ModelVersion)
-	}
-	if status.JevEnabled {
-		t.Error("expected Jev to be disabled by default")
-	}
-	if status.Mode != decisions.ModeLocalOnly {
-		t.Errorf("expected mode %q, got %q", decisions.ModeLocalOnly, status.Mode)
-	}
-
-	// 2. DecideSubagentRole uses Pandu-Micro
-	roleDec := mgr.DecideSubagentRole("audit security vulnerabilities in auth handler")
-	if roleDec == nil {
-		t.Fatal("expected role decision from manager")
-	}
-	if roleDec.Source != "pandu-micro" {
-		t.Errorf("expected decision source 'pandu-micro', got %q", roleDec.Source)
-	}
-
-	// 3. Configure with EnableJev: true -> cloud Jev stays disabled (local_only)
-	err = adapter.Configure(decisions.DecisionConfig{
-		EnableJev: true,
-		JevAPIKey: "sk-jev-test",
-	})
-	if err != nil {
-		t.Fatalf("failed to configure decisions: %v", err)
-	}
-	status2 := adapter.GetStatus()
-	if status2.JevEnabled {
-		t.Error("expected Jev cloud to remain disabled")
-	}
-	if status2.Mode != decisions.ModeLocalOnly {
-		t.Errorf("expected mode %q, got %q", decisions.ModeLocalOnly, status2.Mode)
-	}
-
-	// 4. Configure to disable Jev -> switches back to ModeLocalOnly
-	err = adapter.Configure(decisions.DecisionConfig{
-		EnableJev: false,
-	})
-	if err != nil {
-		t.Fatalf("failed to disable Jev: %v", err)
-	}
-	status3 := adapter.GetStatus()
-	if status3.JevEnabled {
-		t.Error("expected Jev to be disabled")
-	}
-	if status3.Mode != decisions.ModeLocalOnly {
-		t.Errorf("expected mode %q, got %q", decisions.ModeLocalOnly, status3.Mode)
+	_, dec := mgr.DecideSubagentForTask("audit security vulnerabilities in auth handler")
+	if dec == nil || dec.Role != string(RoleReviewer) {
+		t.Fatalf("expected reviewer role decision, got %+v", dec)
 	}
 }
 

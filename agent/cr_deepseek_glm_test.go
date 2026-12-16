@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Haslab-dev/RakitKode/decisions"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/Haslab-dev/RakitKode/search"
@@ -180,6 +179,11 @@ func TestRoutineTasksRoutedToFastTier(t *testing.T) {
 	if got := ClassifyTaskTier("read go.mod", "file_ops", true, false); got != "reasoning" {
 		t.Fatalf("active goal should stay on reasoning, got %q", got)
 	}
+	for _, actionPrompt := range []string{"terapkan", "okay let's go terapkan", "okay terapkan swagget di kilatjs & kilatpy"} {
+		if got := ClassifyTaskTier(actionPrompt, "read", false, false); got != "reasoning" {
+			t.Fatalf("action prompt %q got tier %q, want reasoning", actionPrompt, got)
+		}
+	}
 
 	// Verify DeepSeek and GLM fast model resolution for routine roles.
 	if got := mgr.resolveModelTier("", string(RoleResearch), "deepseek-reasoner"); got != "deepseek-chat" {
@@ -219,29 +223,14 @@ func TestDeepSeekToolLoopPassesReasoningContent(t *testing.T) {
 	}
 }
 
-// TestClassifyTaskTierWithPanduDecision verifies Pandu-Micro decisions steer
-// tier selection: low NeedsTools without delegation goes fast, while planning
-// roles or high-confidence delegation stay on the reasoning tier.
-func TestClassifyTaskTierWithPanduDecision(t *testing.T) {
-	// Pandu-Micro predicts low NeedsTools or read/explore without delegation -> fast.
-	if got := ClassifyTaskTierWithDecision("check this file", "read", decisions.FullDecision{
-		Category:       "read",
-		NeedsTools:     0.2,
-		ShouldDelegate: false,
-		DelegateConf:   0.9,
-	}, false, false); got != "fast" {
-		t.Fatalf("expected fast for low NeedsTools, got %q", got)
+// TestClassifyTaskTierRoutineVsReasoning verifies routine prompts route to fast
+// while complex prompts route to reasoning.
+func TestClassifyTaskTierRoutineVsReasoning(t *testing.T) {
+	if got := ClassifyTaskTier("cek file ini", "read", false, false); got != "fast" {
+		t.Fatalf("expected fast for routine read, got %q", got)
 	}
-
-	// ShouldDelegate with high confidence or planning role -> reasoning.
-	if got := ClassifyTaskTierWithDecision("restructure the module", "modify", decisions.FullDecision{
-		Category:       "modify",
-		Role:           "planning",
-		NeedsTools:     0.95,
-		ShouldDelegate: true,
-		DelegateConf:   0.85,
-	}, false, false); got != "reasoning" {
-		t.Fatalf("expected reasoning for high DelegateConf/planning, got %q", got)
+	if got := ClassifyTaskTier("refactor and architect the module", "modify", false, false); got != "reasoning" {
+		t.Fatalf("expected reasoning for architecture/refactor, got %q", got)
 	}
 }
 

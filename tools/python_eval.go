@@ -12,7 +12,7 @@ import (
 )
 
 // pythonRunnerScript is executed with python3 -c, reading code from stdin.
-// It pre-injects the rakit workspace bridge (Maki code_execution parity),
+// It pre-injects the rakit workspace bridge,
 // providing helper tools (rakit.read, rakit.glob, rakit.grep, rakit.read_json)
 // so the agent can chain multi-step searches locally without bloating context tokens.
 const pythonRunnerScript = `
@@ -20,7 +20,7 @@ import sys, ast, os, glob as _pyglob, re as _pyre, json as _pyjson
 
 class _RakitWorkspace:
     """Workspace helper tool bridge for RakitKode agent scripts.
-    Allows local batching of search/read/grep operations in 1 turn (Maki parity).
+    Allows local batching of search/read/grep operations in 1 turn.
     """
     @staticmethod
     def read(path, start_line=None, end_line=None):
