@@ -6600,6 +6600,21 @@ func (m *Manager) isToolAvailableForSession(sess *Session, toolName string) bool
 	return m.isToolAllowedForSession(sess, toolName)
 }
 
+// ClearAllPinnedTools clears cached PinnedTools across all sessions so newly
+// registered internal tools (e.g. swarm_* or studio tools) are included on the next turn.
+func (m *Manager) ClearAllPinnedTools() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s != nil {
+			s.PinnedTools = nil
+		}
+	}
+}
+
 func (m *Manager) isToolAllowedForSession(sess *Session, toolName string) bool {
 	if sess == nil {
 		return true
@@ -6628,7 +6643,8 @@ func (m *Manager) isToolAllowedForSession(sess *Session, toolName string) bool {
 	// Universal coordination tools are always allowed
 	switch toolName {
 	case "todo", "update_tasks", "invoke_subagent", "task", "select_subagent", "get_subagent_output", "list_subagents", "ask", "schedule", "cancel_schedule", "list_schedules", "create_skill", "load_skill", "skill", "call_skill", "run_skill", "invoke_skill", "list_skills", "load_mcp_tools", "recall_memory", "learn_memory", "write_note", "search_brain", "read_digest",
-		"board_create_task", "board_list_tasks", "board_get_task", "board_update_task", "board_delete_task", "board":
+		"board_create_task", "board_list_tasks", "board_get_task", "board_update_task", "board_delete_task", "board",
+		"swarm_list_agents", "swarm_spawn_worker", "swarm_status", "swarm_message_worker", "swarm_collect_worker", "swarm_handoff":
 		return true
 	}
 
