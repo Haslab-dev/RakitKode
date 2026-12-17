@@ -78,6 +78,8 @@ func (m *Manager) ImportFromExternalAgents(source ImportSource, userHome, worksp
 		}
 	}
 	if wantAGY {
+		// Antigravity IDE / CLI stores MCP servers in ~/.gemini/config/mcp_config.json
+		addFrom("agy", filepath.Join(userHome, ".gemini", "config", "mcp_config.json"), loadGenericMCPJSONFile)
 		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity-cli", "mcp_config.json"), loadGenericMCPJSONFile)
 		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity-cli", "settings.json"), loadGenericMCPJSONFile)
 		addFrom("agy", filepath.Join(userHome, ".gemini", "antigravity", "mcp_config.json"), loadGenericMCPJSONFile)

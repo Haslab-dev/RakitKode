@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/Haslab-dev/RakitKode/agent"
+	"github.com/Haslab-dev/RakitKode/agentconfig"
 	"github.com/Haslab-dev/RakitKode/llm"
 	"github.com/Haslab-dev/RakitKode/mcp"
 )
@@ -111,6 +112,11 @@ var slashCommands = []command{
 		name:        "/plugins",
 		description: "list plugins; /plugins install <marketplace> <id> | uninstall <id>",
 		action:      actionPlugins,
+	},
+	{
+		name:        "/config",
+		description: "import providers/models from other agents: /config import [codex|opencode|claude|agy|all]",
+		action:      actionConfig,
 	},
 	{
 		name:        "/provider",
@@ -1071,6 +1077,98 @@ func actionAPIKey(m *Model) ([]string, tea.Cmd) {
 		return []string{errorStyle.Render("error: " + err.Error())}, nil
 	}
 	return []string{toolDotOKStyle.Render("✓ updated API key for " + cfg.ProviderID)}, nil
+}
+
+// actionConfig imports providers/models (and optionally MCP servers) from the
+// native configuration of another agent (/config import [codex|opencode|claude|agy|all]).
+func actionConfig(m *Model) ([]string, tea.Cmd) {
+	args := m.slashArgs()
+	if len(args) == 0 || args[0] != "import" {
+		return []string{statusStyle.Render("usage: /config import [codex|opencode|claude|agy|all]")}, nil
+	}
+	if m.eng == nil || m.eng.LLM() == nil {
+		return []string{errorStyle.Render("no engine attached")}, nil
+	}
+	userHome, _ := os.UserHomeDir()
+	targets := []string{agentconfig.TargetCodex, agentconfig.TargetOpenCode, agentconfig.TargetClaude, agentconfig.TargetAGY}
+	if len(args) > 1 {
+		t := strings.ToLower(strings.TrimSpace(args[1]))
+		if t == "antigravity" {
+			t = agentconfig.TargetAGY
+		}
+		if t != "all" {
+			switch t {
+			case agentconfig.TargetCodex, agentconfig.TargetOpenCode, agentconfig.TargetClaude, agentconfig.TargetAGY:
+				targets = []string{t}
+			default:
+				return []string{errorStyle.Render("unknown target " + args[1] + " — use codex|opencode|claude|agy|all")}, nil
+			}
+		}
+	}
+
+	out := []string{headerStyle.Render("config import")}
+	imported, skipped := 0, 0
+	importedIDs := []string{}
+	for _, t := range targets {
+		cfg, notes, err := agentconfig.ParseTarget(t, userHome)
+		if err != nil {
+			out = append(out, statusStyle.Render("  • "+t+": "+err.Error()))
+			continue
+		}
+		profiles := m.eng.LLM().GetProviderProfiles()
+		existing := map[string]bool{}
+		for _, p := range profiles {
+			existing[p.ID] = true
+		}
+		for id, p := range cfg.Providers {
+			if existing[id] {
+				skipped++
+				continue
+			}
+			key := p.APIKey
+			if key == "" && p.APIKeyEnv != "" {
+				key = os.Getenv(p.APIKeyEnv)
+			}
+			apiType := "openai"
+			if p.Protocol == agentconfig.ProtocolAnthropicMessages {
+				apiType = "anthropic"
+			}
+			prof := llm.ProviderProfile{
+				ID:      id,
+				Name:    p.Name,
+				APIType: apiType,
+				APIKey:  key,
+				BaseURL: p.BaseURL,
+				Enabled: key != "",
+			}
+			for _, mdl := range cfg.Models {
+				if mdl.Provider == id {
+					prof.AvailableModels = append(prof.AvailableModels, mdl.ID)
+				}
+			}
+			prof.SelectedModels = prof.AvailableModels
+			if _, err := m.eng.LLM().UpsertProviderProfile(prof); err != nil {
+				out = append(out, errorStyle.Render("  ✗ "+t+"/"+id+": "+err.Error()))
+				continue
+			}
+			imported++
+			importedIDs = append(importedIDs, t+"/"+id)
+		}
+		for _, n := range notes {
+			out = append(out, statusStyle.Render("  • "+t+": "+n))
+		}
+	}
+	if imported == 0 && skipped == 0 {
+		out = append(out, statusStyle.Render("  no providers found in codex/opencode/claude/agy configs"))
+	} else {
+		if imported > 0 {
+			out = append(out, toolDotOKStyle.Render(fmt.Sprintf("  ✓ imported %d provider(s): %s", imported, strings.Join(importedIDs, ", "))))
+		}
+		if skipped > 0 {
+			out = append(out, statusStyle.Render(fmt.Sprintf("  • skipped %d existing provider(s)", skipped)))
+		}
+	}
+	return out, nil
 }
 
 // actionSkills opens the interactive skills browser/installer (/skills),

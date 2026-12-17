@@ -78,6 +78,12 @@ func normalizeServerConfig(s ServerConfig) ServerConfig {
 	s.Name = strings.TrimSpace(s.Name)
 	s.Command = strings.TrimSpace(s.Command)
 	s.URL = strings.TrimSpace(s.URL)
+	if s.URL == "" {
+		s.URL = strings.TrimSpace(s.ServerURL)
+	}
+	if s.URL != "" {
+		s.ServerURL = ""
+	}
 	if s.Type == "" {
 		if s.URL != "" {
 			s.Type = "http"

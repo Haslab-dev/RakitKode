@@ -17,6 +17,7 @@ type ServerConfig struct {
 	Env       map[string]string `json:"env"`
 	Type      string            `json:"type,omitempty"` // stdio/local (default) or http/sse
 	URL       string            `json:"url,omitempty"`
+	ServerURL string            `json:"serverUrl,omitempty"` // alternate URL key used by Antigravity/gemini configs
 	Headers   map[string]string `json:"headers,omitempty"`
 	Enabled   bool              `json:"enabled"`
 	Status    string            `json:"status,omitempty"`     // "connected", "error", "disabled"

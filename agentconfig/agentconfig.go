@@ -39,6 +39,7 @@ type Config struct {
 	Providers  map[string]Provider  `json:"providers"`
 	Models     map[string]Model     `json:"models"`
 	MCPServers map[string]MCPServer `json:"mcpServers"`
+	Skills     map[string]Skill     `json:"skills,omitempty"`
 	Defaults   Defaults             `json:"defaults,omitempty"`
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Haslab-dev/RakitKode/agent"
+	"github.com/Haslab-dev/RakitKode/agentconfig"
 	"github.com/Haslab-dev/RakitKode/brain"
 	"github.com/Haslab-dev/RakitKode/events"
 	"github.com/Haslab-dev/RakitKode/hooks"
@@ -154,6 +155,22 @@ func New(opts Options) (*Engine, error) {
 	mcpMgr := opts.MCP
 	if mcpMgr == nil {
 		mcpMgr = mcp.NewManager(home)
+	}
+
+	// Canonical project config (rakitkode.json) seeds providers, models and
+	// MCP servers into the engine before anything else uses them.
+	if cfg, notes, err := agentconfig.LoadWorkspace(workspace); err != nil {
+		log.Printf("[engine] rakitkode.json: %v", err)
+	} else if cfg != nil {
+		seed, err := cfg.SeedToEngine(llmClient, mcpMgr)
+		for _, n := range notes {
+			log.Printf("[engine] rakitkode.json: %v", n)
+		}
+		if err != nil {
+			log.Printf("[engine] rakitkode.json seed: %v", err)
+		} else if seed != nil && (len(seed.Providers) > 0 || len(seed.MCPServers) > 0) {
+			log.Printf("[engine] rakitkode.json: seeded providers=%v mcp=%v", seed.Providers, seed.MCPServers)
+		}
 	}
 
 	permSettings, err := permission.LoadSettings(permission.DefaultSettingsPaths(home, workspace)...)

@@ -3,6 +3,18 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.11.0 — 2026-12-17
+
+### Added
+- **agentconfig**: Native config import from external agents — `ParseTarget` reads codex (`~/.codex/config.toml`), opencode (`~/.config/opencode/opencode.json`), claude (`~/.claude.json`), and agy (`~/.gemini/config/mcp_config.json`) into the canonical Config, incl. `serverUrl`, `disabled`, and array-style `command` handling.
+- **agentconfig**: Canonical project config file — `LoadWorkspace` finds `rakitkode.json` up the tree (canonical schema: `providers`/`models`/`mcpServers`/`skills`/`defaults`), with legacy nested-model tolerance.
+- **agentconfig**: `SeedToEngine` seeds providers, models (via `apiKeyEnv` resolution), default model, and MCP servers into the engine at startup.
+- **engine**: `rakitkode.json` is auto-discovered and seeded into LLM + MCP managers on startup.
+- **tui**: New `/config import [codex|opencode|claude|agy|all]` slash command merging providers/models from other agents (skips existing IDs).
+
+### Fixed
+- **mcp**: AGY (Antigravity) MCP import now reads `~/.gemini/config/mcp_config.json` (previously only the antigravity-cli path) and recognizes the `serverUrl` key so HTTP servers are typed correctly.
+
 ## v0.10.1 — 2026-12-17
 
 ### Fixed
