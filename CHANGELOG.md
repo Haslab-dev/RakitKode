@@ -3,6 +3,11 @@
 All notable changes to RakitKode. Host apps (ForgeADE, KendaliAI) pin tags
 from this file's releases; see CONTRACT.md for the stability policy.
 
+## v0.10.1 — 2026-12-17
+
+### Fixed
+- **Agent (`agent/`)**: Allow swarm tools (`spawn_worker`, `message_worker`, `collect_worker`, etc.) across all personas in `isToolAllowedForSession`, and added `ClearAllPinnedTools` so orchestrator sessions can reset pinned tool state cleanly.
+
 ## v0.10.0 — 2026-12-16
 
 ### Added
